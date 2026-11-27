@@ -1,0 +1,201 @@
+{
+  "fixtures": {
+    "noise": {
+      "bytes": 11525168,
+      "sha256": "7b19f9fbb57b6e3908bd38de91c8dfbb712835810dc5c95541e13a140ccd68cf"
+    },
+    "photo": {
+      "bytes": 223445,
+      "sha256": "24fa4ea05e2d2c3a3c12bcd25eb7017864b17c6cc6553bb7369013a7d6c73546"
+    }
+  },
+  "phases": [
+    {
+      "groups": {
+        "metadata": {
+          "acceptance": {
+            "n": 0
+          },
+          "concurrency": 16,
+          "errors": {},
+          "latency": {
+            "n": 16186,
+            "p50_ms": 6.826,
+            "p95_ms": 8.161,
+            "p99_ms": 9.029
+          },
+          "per_second": 2310.212
+        }
+      },
+      "loadgen": "oha",
+      "phase": "metadata_c16",
+      "seconds": 7.006,
+      "service": {
+        "cgroup_mib_sample_max": 58.84,
+        "cpu_cores_avg": 1.089,
+        "rss_mib_sample_max": 74.64
+      }
+    },
+    {
+      "groups": {
+        "public": {
+          "acceptance": {
+            "n": 0
+          },
+          "concurrency": 16,
+          "errors": {},
+          "latency": {
+            "n": 6494,
+            "p50_ms": 16.575,
+            "p95_ms": 24.543,
+            "p99_ms": 32.433
+          },
+          "per_second": 926.5
+        }
+      },
+      "loadgen": "oha",
+      "phase": "public_c16",
+      "seconds": 7.009,
+      "service": {
+        "cgroup_mib_sample_max": 70.05,
+        "cpu_cores_avg": 1.096,
+        "rss_mib_sample_max": 84.15
+      }
+    },
+    {
+      "groups": {
+        "quality": {
+          "acceptance": {
+            "n": 30,
+            "p50_ms": 39.348,
+            "p95_ms": 44.785,
+            "p99_ms": 48.353
+          },
+          "concurrency": 1,
+          "errors": {},
+          "latency": {
+            "n": 30,
+            "p50_ms": 244.528,
+            "p95_ms": 252.08,
+            "p99_ms": 252.58
+          },
+          "per_second": 4.246,
+          "seconds": 7.066
+        }
+      },
+      "phase": "quality_c1",
+      "seconds": 7.066,
+      "service": {
+        "cgroup_mib_sample_max": 103.28,
+        "cpu_cores_avg": 0.957,
+        "rss_mib_sample_max": 138.04
+      }
+    },
+    {
+      "groups": {
+        "quality": {
+          "acceptance": {
+            "n": 58,
+            "p50_ms": 91.842,
+            "p95_ms": 227.536,
+            "p99_ms": 290.168
+          },
+          "concurrency": 8,
+          "errors": {},
+          "latency": {
+            "n": 58,
+            "p50_ms": 935.71,
+            "p95_ms": 1778.574,
+            "p99_ms": 2128.106
+          },
+          "per_second": 7.465,
+          "seconds": 7.77
+        }
+      },
+      "phase": "quality_c8",
+      "seconds": 7.77,
+      "service": {
+        "cgroup_mib_sample_max": 158.42,
+        "cpu_cores_avg": 1.742,
+        "rss_mib_sample_max": 276.61
+      }
+    },
+    {
+      "groups": {
+        "target": {
+          "acceptance": {
+            "n": 10,
+            "p50_ms": 75.31,
+            "p95_ms": 102.086,
+            "p99_ms": 102.086
+          },
+          "concurrency": 2,
+          "errors": {},
+          "latency": {
+            "n": 10,
+            "p50_ms": 3410.322,
+            "p95_ms": 3498.47,
+            "p99_ms": 3498.47
+          },
+          "per_second": 0.584,
+          "seconds": 17.135
+        }
+      },
+      "phase": "target_c2",
+      "seconds": 17.135,
+      "service": {
+        "cgroup_mib_sample_max": 358.0,
+        "cpu_cores_avg": 1.086,
+        "rss_mib_sample_max": 275.7
+      }
+    },
+    {
+      "groups": {
+        "ordinary": {
+          "acceptance": {
+            "n": 53,
+            "p50_ms": 81.046,
+            "p95_ms": 120.021,
+            "p99_ms": 127.712
+          },
+          "concurrency": 2,
+          "errors": {},
+          "latency": {
+            "n": 53,
+            "p50_ms": 543.313,
+            "p95_ms": 673.919,
+            "p99_ms": 702.313
+          },
+          "per_second": 3.661,
+          "seconds": 14.478
+        },
+        "target": {
+          "acceptance": {
+            "n": 8,
+            "p50_ms": 162.584,
+            "p95_ms": 193.411,
+            "p99_ms": 193.411
+          },
+          "concurrency": 2,
+          "errors": {},
+          "latency": {
+            "n": 8,
+            "p50_ms": 4258.674,
+            "p95_ms": 4618.392,
+            "p99_ms": 4618.392
+          },
+          "per_second": 0.471,
+          "seconds": 16.974
+        }
+      },
+      "phase": "mixed_c4",
+      "seconds": 16.974,
+      "service": {
+        "cgroup_mib_sample_max": 387.79,
+        "cpu_cores_avg": 1.645,
+        "rss_mib_sample_max": 449.03
+      }
+    }
+  ],
+  "version": "fastapi"
+}

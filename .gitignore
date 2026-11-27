@@ -1,0 +1,7 @@
+/target/
+/data/
+.env
+
+__pycache__/
+/data-fastapi/
+/.venv/

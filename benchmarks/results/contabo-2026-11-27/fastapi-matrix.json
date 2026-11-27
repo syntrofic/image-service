@@ -1,0 +1,50 @@
+{
+  "formats": {
+    "avif": {
+      "bytes": 45601,
+      "sha256": "fe587411984698d80ea26aa2ff629d2cfed78886988df416182b648bbbd2ad87",
+      "webp_roundtrip_sha256": "42f38abbed98c8c7ad6fa7310f5e8af4c0f10ccf77a8743a70bf5931a95bc3c5"
+    },
+    "bmp": {
+      "bytes": 4915338,
+      "sha256": "8ebb8c57f4c18a70b438c062fdd44b96b6918f5b690b488ba3b1a0a23b55c22c",
+      "webp_roundtrip_sha256": "792d22bf401d247b81b343ba1a0cce116f7d7cf4dc12e4aa06a566483cadbb14"
+    },
+    "heic": {
+      "bytes": 82329,
+      "sha256": "016bd7682246a37d8d6697832ae6d56440a81e4078f7085b4fdb3bb0fea23a8d",
+      "webp_roundtrip_sha256": "b603cfbf4b01937680d93482164abd7749cda7e4f8527c9231f9fbdebf937b53"
+    },
+    "jp2": {
+      "bytes": 168273,
+      "sha256": "c0bef9dae6e5b01bd6dd1f11efc86ddcaf78d1b52f68d28c2c83b5db5541703b",
+      "webp_roundtrip_sha256": "e0db459ed3874987158901727e2603db7f137a1219020bab4136a99082ba0abf"
+    },
+    "jpeg": {
+      "bytes": 151018,
+      "sha256": "eb1f981bf46bd607da5001e0277210887b8d5de7ea9b700267b2f283c3e70b05",
+      "webp_roundtrip_sha256": "9b2cb174b9e0c667aeac257e7b1c733c4d2cc81dd74f0cbc5552c729c2fa30f4"
+    },
+    "jxl": {
+      "bytes": 85254,
+      "sha256": "0bc5229910e42f9399ccea46d65089855026a465b59d2abe78ca5f7a698a376e",
+      "webp_roundtrip_sha256": "9d0df454847b0410616642e4c42069377bcab81067f2f980470d544889d93316"
+    },
+    "png": {
+      "bytes": 2727817,
+      "sha256": "a1d9cdb85de6d3a8e9556e2e78301ae24a384e7a4c039d558bc3d6164015eb9d",
+      "webp_roundtrip_sha256": "792d22bf401d247b81b343ba1a0cce116f7d7cf4dc12e4aa06a566483cadbb14"
+    },
+    "tiff": {
+      "bytes": 1818720,
+      "sha256": "070d44ba582f032e2074b5df3565b3a90e3065aab0c9ddabf25f416e22a33841",
+      "webp_roundtrip_sha256": "792d22bf401d247b81b343ba1a0cce116f7d7cf4dc12e4aa06a566483cadbb14"
+    },
+    "webp": {
+      "bytes": 67768,
+      "sha256": "792d22bf401d247b81b343ba1a0cce116f7d7cf4dc12e4aa06a566483cadbb14",
+      "webp_roundtrip_sha256": "9248a60447f08bbd51416e47e1ae2e4565cf42b34e3542cd857bf546776295f8"
+    }
+  },
+  "version": "fastapi"
+}

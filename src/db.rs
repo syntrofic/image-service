@@ -1,0 +1,691 @@
+use crate::model::{
+    Blob, Config, Destination, Job, Object, RECORD_TTL, RESULT_TTL, Visibility, now,
+};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{
+    collections::HashSet,
+    fmt,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::Semaphore;
+
+const LIVE: &str = "('queued','running','cancel_requested')";
+const JOB: &str = "id, owner, source_object, source, options, status, heavy, queued, deadline, attempt, finished, expires, result, object_id, error";
+const OBJECT: &str = "id, owner, blob, visibility, display_name, created, deleted";
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS credentials (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, password TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+    digest TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES credentials(id), expires INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tokens_owner ON tokens(owner);
+CREATE INDEX IF NOT EXISTS tokens_expiry ON tokens(expires);
+CREATE TABLE IF NOT EXISTS objects (
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES credentials(id), blob TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE, bytes INTEGER NOT NULL, visibility INTEGER NOT NULL, display_name TEXT,
+    created INTEGER NOT NULL, deleted INTEGER, removed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS objects_owner ON objects(owner, deleted, created DESC, id DESC);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES credentials(id), source_object TEXT,
+    source TEXT NOT NULL, source_path TEXT NOT NULL, options TEXT NOT NULL,
+    status TEXT NOT NULL, heavy INTEGER NOT NULL, queued INTEGER NOT NULL, deadline INTEGER NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0, finished INTEGER, expires INTEGER, result TEXT,
+    result_path TEXT, result_bytes INTEGER, object_id TEXT, error TEXT,
+    reserve INTEGER NOT NULL, permanent INTEGER NOT NULL, source_removed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, heavy, queued, id);
+CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner, status);
+CREATE INDEX IF NOT EXISTS jobs_source_object ON jobs(source_object, status);
+CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs(expires) WHERE result_path IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_source_cleanup ON jobs(finished) WHERE source_object IS NULL AND source_removed=0 AND finished IS NOT NULL;
+CREATE INDEX IF NOT EXISTS objects_cleanup ON objects(deleted) WHERE deleted IS NOT NULL AND removed=0;
+CREATE TABLE IF NOT EXISTS idempotency (
+    owner TEXT NOT NULL, endpoint TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    resource TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(owner, endpoint, key)
+);
+CREATE INDEX IF NOT EXISTS idempotency_expiry ON idempotency(expires);
+";
+
+#[derive(Clone)]
+pub struct Db {
+    inner: Arc<Mutex<Connection>>,
+    waiting: Arc<Semaphore>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reject {
+    CredentialLimit,
+    Busy,
+    Quota,
+    Conflict,
+    Missing,
+    NameTaken,
+    Terminal,
+    Unauthorized,
+}
+
+impl fmt::Display for Reject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Reject {}
+
+pub struct Idempotency {
+    pub key: String,
+    pub fingerprint: String,
+}
+
+#[derive(Serialize)]
+pub struct Usage {
+    pub object_bytes: u64,
+    pub object_count: usize,
+    pub object_bytes_reserved: u64,
+    pub temporary_bytes: u64,
+    pub temporary_bytes_reserved: u64,
+    pub queued: usize,
+    pub running: usize,
+}
+
+pub enum Outcome {
+    Temporary(Blob),
+    Permanent(Object),
+    Failed(&'static str),
+}
+
+pub enum Finalized {
+    Published,
+    Terminal,
+    Stale,
+}
+
+pub struct Removal {
+    pub id: String,
+    pub path: String,
+    pub kind: RemovalKind,
+}
+
+pub enum RemovalKind {
+    Object,
+    Result,
+    Source,
+}
+
+impl Db {
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(3))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+        )?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(conn)),
+            waiting: Arc::new(Semaphore::new(12)),
+        })
+    }
+
+    pub async fn call<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = Arc::clone(&self.waiting).acquire_owned().await?;
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut conn = inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+            action(&mut conn)
+        })
+        .await?
+    }
+
+    pub async fn recover(&self) -> Result<()> {
+        self.call(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("UPDATE jobs SET status='queued' WHERE status='running' AND attempt < 2 AND deadline > ?1", [now()])?;
+            tx.execute("UPDATE jobs SET status='failed', error='worker_interrupted', finished=?1 WHERE status='running'", [now()])?;
+            tx.execute("UPDATE jobs SET status='canceled', finished=?1 WHERE status='cancel_requested'", [now()])?;
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
+    pub async fn register(&self, id: String, name: String, password: String) -> Result<()> {
+        self.call(move |conn| {
+            let inserted = conn.execute("INSERT INTO credentials(id,name,password) VALUES (?1,?2,?3) ON CONFLICT(name) DO NOTHING", params![id, name, password])?;
+            ensure!(inserted == 1, Reject::NameTaken);
+            Ok(())
+        }).await
+    }
+
+    pub async fn credentials(
+        &self,
+        field: &'static str,
+        value: String,
+    ) -> Result<Option<(String, String)>> {
+        self.call(move |conn| {
+            let sql = match field {
+                "name" => "SELECT id,password FROM credentials WHERE name=?1",
+                _ => "SELECT id,password FROM credentials WHERE id=?1",
+            };
+            Ok(conn
+                .query_row(sql, [value], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn issue(
+        &self,
+        owner: String,
+        password_hash: String,
+        digest: String,
+        expires: i64,
+    ) -> Result<()> {
+        self.call(move |conn| {
+            let inserted = conn.execute(
+                "INSERT INTO tokens SELECT ?1,id,?4 FROM credentials WHERE id=?2 AND password=?3",
+                params![digest, owner, password_hash, expires],
+            )?;
+            ensure!(inserted == 1, Reject::Unauthorized);
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn owner(&self, digest: String) -> Result<Option<String>> {
+        self.call(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT owner FROM tokens WHERE digest=?1 AND expires>?2",
+                    params![digest, now()],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn rotate(&self, owner: String, previous: String, replacement: String) -> Result<()> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let updated = tx.execute(
+                "UPDATE credentials SET password=?1 WHERE id=?2 AND password=?3",
+                params![replacement, owner, previous],
+            )?;
+            ensure!(updated == 1, Reject::Unauthorized);
+            tx.execute("DELETE FROM tokens WHERE owner=?1", [owner])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn usage(&self, owner: String) -> Result<Usage> {
+        self.call(move |conn| usage(conn, &owner)).await
+    }
+
+    pub async fn submit(
+        &self,
+        config: Config,
+        job: Job,
+        idem: Option<Idempotency>,
+    ) -> Result<String> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            if let Some(id) = replay(&tx, &job.owner, "jobs", idem.as_ref())? {
+                return Ok(id);
+            }
+            if let Some(id) = &job.source_object {
+                ensure!(object(&tx, id)?.is_some_and(|value| value.owner == job.owner && value.deleted.is_none()), Reject::Missing);
+            }
+            let used = usage(&tx, &job.owner)?;
+            ensure!(used.queued + used.running < config.per_credential_jobs, Reject::CredentialLimit);
+            let (queued, same_class): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*),COUNT(CASE WHEN heavy=?1 THEN 1 END) FROM jobs WHERE status='queued'",
+                [job.heavy], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let other_reserve = if job.heavy { config.ordinary_reserve } else { config.heavy_reserve };
+            ensure!(queued < config.queue as i64 && same_class < (config.queue - other_reserve) as i64, Reject::Busy);
+            let reserve = job.options.compression.max_bytes.unwrap_or(config.max_output);
+            let permanent = matches!(job.options.destination, Destination::Object { .. });
+            if permanent {
+                object_room(&tx, &config, &job.owner, &used, reserve)?;
+            } else {
+                let global: i64 = tx.query_row(
+                    &format!("SELECT COALESCE(SUM(CASE WHEN status IN {LIVE} THEN reserve ELSE COALESCE(result_bytes,0) END),0) FROM jobs WHERE permanent=0"),
+                    [], |row| row.get(0),
+                )?;
+                ensure!(used.temporary_bytes.saturating_add(used.temporary_bytes_reserved).saturating_add(reserve) <= config.credential_temporary_bytes, Reject::CredentialLimit);
+                ensure!((global as u64).saturating_add(reserve) <= config.temporary_bytes, Reject::Busy);
+            }
+            tx.execute(
+                "INSERT INTO jobs(id,owner,source_object,source,source_path,options,status,heavy,queued,deadline,reserve,permanent)
+                 VALUES (?1,?2,?3,?4,?5,?6,'queued',?7,?8,?9,?10,?11)",
+                params![job.id, job.owner, job.source_object, serde_json::to_string(&job.source)?, job.source.relative,
+                    serde_json::to_string(&job.options)?, job.heavy, job.queued, job.deadline, reserve as i64, permanent],
+            )?;
+            remember(&tx, &job.owner, "jobs", idem.as_ref(), &job.id)?;
+            tx.commit()?;
+            Ok(job.id)
+        }).await
+    }
+
+    pub async fn jobs(&self) -> Result<Vec<Job>> {
+        self.call(|conn| {
+            let stamp = now();
+            conn.execute("UPDATE jobs SET status='failed',error='queue_deadline_exceeded',finished=?1 WHERE status='queued' AND deadline<=?1", [stamp])?;
+            let mut statement = conn.prepare(&format!("SELECT {JOB} FROM jobs WHERE status='queued' ORDER BY queued,id"))?;
+            Ok(statement.query_map([], read_job)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        }).await
+    }
+
+    pub async fn job(&self, id: String) -> Result<Option<Job>> {
+        self.call(move |conn| job(conn, &id)).await
+    }
+
+    pub async fn claim(&self, id: String) -> Result<bool> {
+        self.call(move |conn| Ok(conn.execute(
+            "UPDATE jobs SET status='running',attempt=attempt+1 WHERE id=?1 AND status='queued' AND deadline>?2",
+            params![id, now()],
+        )? == 1)).await
+    }
+
+    pub async fn cancel(&self, owner: String, id: String) -> Result<bool> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let job = job(&tx, &id)?
+                .filter(|value| value.owner == owner)
+                .ok_or(Reject::Missing)?;
+            let pending = match job.status.as_str() {
+                "queued" => {
+                    tx.execute(
+                        "UPDATE jobs SET status='canceled',finished=?1 WHERE id=?2",
+                        params![now(), id],
+                    )?;
+                    false
+                }
+                "running" => {
+                    tx.execute(
+                        "UPDATE jobs SET status='cancel_requested' WHERE id=?1",
+                        [&id],
+                    )?;
+                    true
+                }
+                "cancel_requested" => true,
+                "canceled" => false,
+                _ => return Err(Reject::Terminal.into()),
+            };
+            tx.commit()?;
+            Ok(pending)
+        })
+        .await
+    }
+
+    pub async fn retry(&self, id: String, attempt: u32) -> Result<bool> {
+        self.call(move |conn| Ok(conn.execute(
+            "UPDATE jobs SET status='queued' WHERE id=?1 AND attempt=?2 AND attempt<2 AND status='running' AND deadline>?3",
+            params![id, attempt, now()],
+        )? == 1)).await
+    }
+
+    pub async fn finish(&self, id: String, attempt: u32, outcome: Outcome) -> Result<Finalized> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let Some(job) = job(&tx, &id)? else { return Ok(Finalized::Stale); };
+            if attempt != job.attempt || !matches!(job.status.as_str(), "running" | "cancel_requested") {
+                return Ok(Finalized::Stale);
+            }
+            let stamp = now();
+            let result = if job.status == "cancel_requested" {
+                tx.execute("UPDATE jobs SET status='canceled',finished=?1 WHERE id=?2", params![stamp, id])?;
+                Finalized::Terminal
+            } else {
+                match outcome {
+                    Outcome::Temporary(blob) => {
+                        tx.execute(
+                            "UPDATE jobs SET status='succeeded',finished=?1,expires=?2,result=?3,result_path=?4,result_bytes=?5 WHERE id=?6",
+                            params![stamp, stamp + RESULT_TTL, serde_json::to_string(&blob)?, blob.relative, blob.bytes as i64, id],
+                        )?;
+                        Finalized::Published
+                    }
+                    Outcome::Permanent(object) => {
+                        insert_object(&tx, &object)?;
+                        tx.execute("UPDATE jobs SET status='succeeded',finished=?1,object_id=?2 WHERE id=?3", params![stamp, object.id, id])?;
+                        Finalized::Published
+                    }
+                    Outcome::Failed(code) => {
+                        tx.execute("UPDATE jobs SET status='failed',finished=?1,error=?2 WHERE id=?3", params![stamp, code, id])?;
+                        Finalized::Terminal
+                    }
+                }
+            };
+            tx.commit()?;
+            Ok(result)
+        }).await
+    }
+
+    pub async fn put_object(
+        &self,
+        config: Config,
+        value: Object,
+        idem: Option<Idempotency>,
+    ) -> Result<String> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            if let Some(id) = replay(&tx, &value.owner, "objects", idem.as_ref())? {
+                return Ok(id);
+            }
+            let used = usage(&tx, &value.owner)?;
+            object_room(&tx, &config, &value.owner, &used, value.blob.bytes)?;
+            insert_object(&tx, &value)?;
+            remember(&tx, &value.owner, "objects", idem.as_ref(), &value.id)?;
+            tx.commit()?;
+            Ok(value.id)
+        })
+        .await
+    }
+
+    pub async fn object(&self, id: String) -> Result<Option<Object>> {
+        self.call(move |conn| object(conn, &id)).await
+    }
+
+    pub async fn objects(
+        &self,
+        owner: String,
+        cursor: Option<(i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<Object>> {
+        self.call(move |conn| {
+            let (before, id) = cursor.unwrap_or((i64::MAX, String::new()));
+            let sql = format!("SELECT {OBJECT} FROM objects WHERE owner=?1 AND deleted IS NULL AND (created,id)<(?2,?3) ORDER BY created DESC,id DESC LIMIT ?4");
+            let mut statement = conn.prepare(&sql)?;
+            Ok(statement.query_map(params![owner, before, id, limit as i64], read_object)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        }).await
+    }
+
+    pub async fn patch(
+        &self,
+        owner: String,
+        id: String,
+        visibility: Option<Visibility>,
+        name: Option<Option<String>>,
+    ) -> Result<Object> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let mut item = object(&tx, &id)?
+                .filter(|value| value.owner == owner && value.deleted.is_none())
+                .ok_or(Reject::Missing)?;
+            if let Some(value) = visibility {
+                item.visibility = value;
+            }
+            if let Some(value) = name {
+                item.display_name = value;
+            }
+            tx.execute(
+                "UPDATE objects SET visibility=?1,display_name=?2 WHERE id=?3",
+                params![item.visibility == Visibility::Public, item.display_name, id],
+            )?;
+            tx.commit()?;
+            Ok(item)
+        })
+        .await
+    }
+
+    pub async fn delete(&self, owner: String, id: String) -> Result<()> {
+        self.call(move |conn| {
+            let updated = conn.execute(
+                "UPDATE objects SET deleted=COALESCE(deleted,?1) WHERE id=?2 AND owner=?3",
+                params![now(), id, owner],
+            )?;
+            ensure!(updated == 1, Reject::Missing);
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn cleanup(&self) -> Result<Vec<Removal>> {
+        self.call(|conn| {
+            let stamp = now();
+            let tx = conn.transaction()?;
+            tx.execute("UPDATE jobs SET status='expired' WHERE result_path IS NOT NULL AND expires<=?1 AND status='succeeded'", [stamp])?;
+            tx.execute("DELETE FROM tokens WHERE expires<=?1", [stamp])?;
+            tx.execute("DELETE FROM idempotency WHERE expires<=?1", [stamp])?;
+            tx.execute("DELETE FROM jobs WHERE finished<=?1 AND result_path IS NULL AND (source_object IS NOT NULL OR source_removed=1)", [stamp - RECORD_TTL])?;
+            tx.execute("DELETE FROM objects WHERE removed=1 AND deleted<=?1", [stamp - RECORD_TTL])?;
+            let mut removed = Vec::new();
+            {
+                let mut statement = tx.prepare("SELECT id,result_path FROM jobs WHERE status='expired' AND result_path IS NOT NULL ORDER BY expires LIMIT 512")?;
+                for row in statement.query_map([], |r| Ok(Removal { id: r.get(0)?, path: r.get(1)?, kind: RemovalKind::Result }))? {
+                    removed.push(row?);
+                }
+            }
+            {
+                let sql = format!("SELECT id,path FROM objects o WHERE deleted IS NOT NULL AND removed=0
+                    AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.source_object=o.id AND j.status IN {LIVE}) ORDER BY deleted LIMIT 512");
+                let mut statement = tx.prepare(&sql)?;
+                for row in statement.query_map([], |r| Ok(Removal { id: r.get(0)?, path: r.get(1)?, kind: RemovalKind::Object }))? {
+                    removed.push(row?);
+                }
+            }
+            {
+                let sql = "SELECT id,source_path FROM jobs WHERE source_object IS NULL AND source_removed=0 AND finished IS NOT NULL ORDER BY finished LIMIT 512";
+                let mut statement = tx.prepare(sql)?;
+                for row in statement.query_map([], |r| Ok(Removal { id: r.get(0)?, path: r.get(1)?, kind: RemovalKind::Source }))? {
+                    removed.push(row?);
+                }
+            }
+            tx.commit()?;
+            Ok(removed)
+        }).await
+    }
+
+    pub async fn removed(&self, values: Vec<Removal>) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            for value in values {
+                let sql = match value.kind {
+                    RemovalKind::Object => "UPDATE objects SET removed=1 WHERE id=?1 AND deleted IS NOT NULL",
+                    RemovalKind::Result => "UPDATE jobs SET result_path=NULL,result_bytes=NULL,result=NULL WHERE id=?1 AND status='expired'",
+                    RemovalKind::Source => "UPDATE jobs SET source_removed=1 WHERE id=?1",
+                };
+                tx.prepare_cached(sql)?.execute([&value.id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
+    pub async fn paths(&self) -> Result<HashSet<String>> {
+        self.call(|conn| {
+            let sql = format!(
+                "SELECT source_path FROM jobs WHERE status IN {LIVE} AND source_object IS NULL
+                UNION SELECT result_path FROM jobs WHERE result_path IS NOT NULL
+                UNION SELECT path FROM objects WHERE removed=0"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            Ok(stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?)
+        })
+        .await
+    }
+}
+
+fn object_room(
+    conn: &Connection,
+    config: &Config,
+    owner: &str,
+    used: &Usage,
+    bytes: u64,
+) -> Result<()> {
+    let pending: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM jobs WHERE owner=?1 AND permanent=1 AND status IN {LIVE}"),
+        [owner],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        used.object_count.saturating_add(pending as usize) < config.object_count,
+        Reject::Quota
+    );
+    ensure!(
+        used.object_bytes
+            .saturating_add(used.object_bytes_reserved)
+            .saturating_add(bytes)
+            <= config.object_bytes,
+        Reject::Quota
+    );
+    Ok(())
+}
+
+fn usage(conn: &Connection, owner: &str) -> Result<Usage> {
+    let (object_bytes, object_count) = conn.query_row(
+        "SELECT COALESCE(SUM(bytes),0),COUNT(*) FROM objects WHERE owner=?1 AND removed=0",
+        [owner],
+        |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as usize)),
+    )?;
+    let sql = format!(
+        "SELECT
+        COALESCE(SUM(CASE WHEN permanent=1 AND status IN {LIVE} THEN reserve END),0),
+        COALESCE(SUM(result_bytes),0),
+        COALESCE(SUM(CASE WHEN permanent=0 AND status IN {LIVE} THEN reserve END),0),
+        COUNT(CASE WHEN status='queued' THEN 1 END),
+        COUNT(CASE WHEN status IN ('running','cancel_requested') THEN 1 END)
+        FROM jobs WHERE owner=?1"
+    );
+    Ok(conn.query_row(&sql, [owner], |r| {
+        Ok(Usage {
+            object_bytes,
+            object_count,
+            object_bytes_reserved: r.get::<_, i64>(0)? as u64,
+            temporary_bytes: r.get::<_, i64>(1)? as u64,
+            temporary_bytes_reserved: r.get::<_, i64>(2)? as u64,
+            queued: r.get::<_, i64>(3)? as usize,
+            running: r.get::<_, i64>(4)? as usize,
+        })
+    })?)
+}
+
+fn replay(
+    tx: &Transaction<'_>,
+    owner: &str,
+    endpoint: &str,
+    key: Option<&Idempotency>,
+) -> Result<Option<String>> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let row: Option<(String, String)> = tx.query_row(
+        "SELECT fingerprint,resource FROM idempotency WHERE owner=?1 AND endpoint=?2 AND key=?3 AND expires>?4",
+        params![owner, endpoint, key.key, now()], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    match row {
+        Some((fingerprint, resource)) if fingerprint == key.fingerprint => Ok(Some(resource)),
+        Some(_) => Err(Reject::Conflict.into()),
+        None => Ok(None),
+    }
+}
+
+fn remember(
+    tx: &Transaction<'_>,
+    owner: &str,
+    endpoint: &str,
+    key: Option<&Idempotency>,
+    resource: &str,
+) -> Result<()> {
+    if let Some(key) = key {
+        tx.execute(
+            "INSERT INTO idempotency VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(owner,endpoint,key) DO UPDATE SET fingerprint=excluded.fingerprint,resource=excluded.resource,expires=excluded.expires",
+            params![owner, endpoint, key.key, key.fingerprint, resource, now() + RECORD_TTL],
+        )?;
+    }
+    Ok(())
+}
+
+fn insert_object(tx: &Transaction<'_>, item: &Object) -> Result<()> {
+    tx.execute("INSERT INTO objects(id,owner,blob,path,bytes,visibility,display_name,created) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![item.id, item.owner, serde_json::to_string(&item.blob)?, item.blob.relative, item.blob.bytes as i64,
+            item.visibility == Visibility::Public, item.display_name, item.created])?;
+    Ok(())
+}
+
+fn job(conn: &Connection, id: &str) -> Result<Option<Job>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {JOB} FROM jobs WHERE id=?1"),
+            [id],
+            read_job,
+        )
+        .optional()?)
+}
+
+fn object(conn: &Connection, id: &str) -> Result<Option<Object>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {OBJECT} FROM objects WHERE id=?1"),
+            [id],
+            read_object,
+        )
+        .optional()?)
+}
+
+fn read_job(r: &Row<'_>) -> rusqlite::Result<Job> {
+    Ok(Job {
+        id: r.get(0)?,
+        owner: r.get(1)?,
+        source_object: r.get(2)?,
+        source: json(r, 3)?,
+        options: json(r, 4)?,
+        status: r.get(5)?,
+        heavy: r.get(6)?,
+        queued: r.get(7)?,
+        deadline: r.get(8)?,
+        attempt: r.get(9)?,
+        finished: r.get(10)?,
+        expires: r.get(11)?,
+        result: r
+            .get::<_, Option<String>>(12)?
+            .map(|value| decode(12, &value))
+            .transpose()?,
+        object_id: r.get(13)?,
+        error: r.get(14)?,
+    })
+}
+
+fn read_object(r: &Row<'_>) -> rusqlite::Result<Object> {
+    Ok(Object {
+        id: r.get(0)?,
+        owner: r.get(1)?,
+        blob: json(r, 2)?,
+        visibility: if r.get(3)? {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        },
+        display_name: r.get(4)?,
+        created: r.get(5)?,
+        deleted: r.get(6)?,
+    })
+}
+
+fn json<T: DeserializeOwned>(r: &Row<'_>, i: usize) -> rusqlite::Result<T> {
+    decode(i, &r.get::<_, String>(i)?)
+}
+
+fn decode<T: DeserializeOwned>(i: usize, value: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
