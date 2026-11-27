@@ -29,6 +29,13 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+#[derive(Default)]
+struct EncodeOptions {
+    quality: Option<u8>,
+    target: Option<u64>,
+    fast_webp: bool,
+}
+
 impl Engine {
     pub async fn start(config: &Config) -> Result<Self> {
         let mut engine = Self {
@@ -71,7 +78,16 @@ impl Engine {
                 let candidate = format!("{scratch}/codec-check.{}", format.extension());
                 let quality = format.quality().then_some(80);
                 if engine
-                    .encode(&source, &candidate, format, quality, None, None)
+                    .encode(
+                        &source,
+                        &candidate,
+                        format,
+                        EncodeOptions {
+                            quality,
+                            ..Default::default()
+                        },
+                        None,
+                    )
                     .await
                     .is_ok_and(|success| success)
                     && engine
@@ -187,8 +203,13 @@ impl Engine {
         let bound = block_limit.map_or(longest.min(format_limit), |blocks| {
             longest_edge_for_blocks(source.width, source.height, format_limit, blocks)
         });
+        let bound = bound.min(job.options.compression.max_edge.unwrap_or(u32::MAX));
         let scale = (bound < longest).then_some(bound);
-        if target.is_none() && scale.is_some() && block_limit.is_none() {
+        if target.is_none()
+            && scale.is_some()
+            && block_limit.is_none()
+            && job.options.compression.max_edge.is_none()
+        {
             return Err(Failure("output_dimensions_unsupported"));
         }
         if self
@@ -244,11 +265,22 @@ impl Engine {
         let source = &job.source.relative;
         let cap = target.unwrap_or(self.config.max_output);
         let mut encodes = Vec::new();
+        if let Some(first) = job.options.compression.first_quality {
+            encodes.push((Some(first), None));
+            if first > 68 {
+                encodes.push((Some(68), None));
+            }
+        }
         if format == Format::Webp && self.native_webp_target && target.is_some() {
             encodes.push((None, target));
         }
         if target.is_some() && format.quality() {
-            encodes.extend([90, 75, 55, 35, 15, 1].map(|value| (Some(value), None)));
+            encodes.extend(
+                [90, 75, 55, 35, 15, 1]
+                    .into_iter()
+                    .filter(|&q| Some(q) != job.options.compression.first_quality)
+                    .map(|q| (Some(q), None)),
+            );
         } else {
             encodes.push((quality, None));
         }
@@ -259,7 +291,17 @@ impl Engine {
                 Err(_) => return Err(Failure("storage_unavailable")),
             }
             if self
-                .encode(source, candidate, format, quality, native, scale)
+                .encode(
+                    source,
+                    candidate,
+                    format,
+                    EncodeOptions {
+                        quality,
+                        target: native,
+                        fast_webp: job.options.compression.first_quality.is_some(),
+                    },
+                    scale,
+                )
                 .await?
                 && tokio::fs::metadata(self.config.data.join(candidate))
                     .await
@@ -276,15 +318,17 @@ impl Engine {
         source: &str,
         candidate: &str,
         format: Format,
-        quality: Option<u8>,
-        target: Option<u64>,
+        encoding: EncodeOptions,
         scale: Option<u32>,
     ) -> Result<bool, Failure> {
         let mut options = vec!["keep=none".to_owned()];
-        if let Some(value) = quality {
+        if encoding.fast_webp && format == Format::Webp {
+            options.push("effort=2".into());
+        }
+        if let Some(value) = encoding.quality {
             options.push(format!("Q={value}"));
         }
-        if let Some(value) = target {
+        if let Some(value) = encoding.target {
             options.push(format!("target_size={value}"));
             options.push("passes=5".into());
         }

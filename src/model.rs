@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 pub const MAX_INPUT: u64 = 20_000_000;
 pub const ACCOUNT_OBJECT_BYTES: u64 = 500_000_000;
+pub const MIN_PREVIEW_BYTES: u64 = 200_000;
 pub const MIN_TARGET: u64 = 500_000;
 pub const RESULT_TTL: i64 = 30 * 60;
 pub const RECORD_TTL: i64 = 24 * 60 * 60;
@@ -283,6 +284,10 @@ pub struct Compression {
     pub max_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_32px_blocks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_edge: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_quality: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

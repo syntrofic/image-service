@@ -2,8 +2,8 @@ use crate::{
     db::{Db, Idempotency, PublicStats, QueueActivity, Reject},
     engine::{Engine, Failure, Staged, persist},
     model::{
-        Blob, Config, Destination, Format, Job, MAX_INPUT, MIN_TARGET, Object, ObjectOptions,
-        Options, TOKEN_TTL, Visibility, id, now, object_relative, time, valid_id,
+        Blob, Config, Destination, Format, Job, MAX_INPUT, MIN_PREVIEW_BYTES, MIN_TARGET, Object,
+        ObjectOptions, Options, TOKEN_TTL, Visibility, id, now, object_relative, time, valid_id,
     },
 };
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -43,6 +43,8 @@ pub struct App {
     pub db: Db,
     pub engine: Engine,
     pub wake: Notify,
+    pub completed: tokio::sync::broadcast::Sender<String>,
+    waiting: Semaphore,
     pub shutdown: CancellationToken,
     pub cancellations: Mutex<HashMap<String, CancellationToken>>,
     uploads: Limits,
@@ -75,6 +77,8 @@ impl App {
             db,
             engine,
             wake: Notify::new(),
+            completed: tokio::sync::broadcast::channel(256).0,
+            waiting: Semaphore::new(192),
             shutdown,
             cancellations: Mutex::new(HashMap::new()),
         })
@@ -528,7 +532,7 @@ async fn capabilities(State(state): State<Arc<App>>, headers: HeaderMap) -> Resu
     Ok(json_response(
         StatusCode::OK,
         json!({
-            "formats": formats, "max_input_bytes": MAX_INPUT, "min_target_bytes": MIN_TARGET,
+            "formats": formats, "max_input_bytes": MAX_INPUT, "min_target_bytes": MIN_TARGET, "min_webp_preview_bytes": MIN_PREVIEW_BYTES,
             "max_output_bytes": state.config.max_output, "max_pixels": state.config.max_pixels,
         }),
     ))
@@ -750,8 +754,25 @@ fn check_options(state: &App, options: &Options) -> Result<()> {
         return Err(error(422, "quality_unsupported"));
     }
     if compression
+        .max_edge
+        .is_some_and(|edge| !(1..=16_383).contains(&edge))
+        || (compression.max_edge.is_some() && options.format != Format::Webp)
+        || compression.first_quality.is_some_and(|quality| {
+            !(1..=100).contains(&quality)
+                || options.format != Format::Webp
+                || compression.max_bytes.is_none()
+        })
+    {
+        return Err(error(422, "invalid_compression"));
+    }
+    let minimum = if compression.max_edge.is_some() {
+        MIN_PREVIEW_BYTES
+    } else {
+        MIN_TARGET
+    };
+    if compression
         .max_bytes
-        .is_some_and(|value| !(MIN_TARGET..=state.config.max_output).contains(&value))
+        .is_some_and(|value| !(minimum..=state.config.max_output).contains(&value))
     {
         return Err(error(422, "invalid_target_size"));
     }
@@ -813,7 +834,8 @@ async fn submit(State(state): State<Arc<App>>, request: Request) -> Result<Respo
         heavy: options.format.expensive()
             || source.image.format.expensive()
             || source.image.pixels() >= 12_000_000
-            || options.compression.max_bytes.is_some(),
+            || (options.compression.max_bytes.is_some()
+                && options.compression.first_quality.is_none()),
         options,
         source,
         status: "queued".into(),
@@ -875,7 +897,28 @@ async fn job_status(
     headers: HeaderMap,
 ) -> Result<Response> {
     let owner = authenticate(&state, &headers).await?;
-    let job = owned_job(&state, &owner, id).await?;
+    let mut events = state.completed.subscribe();
+    let mut job = owned_job(&state, &owner, id.clone()).await?;
+    let mut waited = false;
+    if headers.get("prefer").is_some_and(|value| value == "wait=2")
+        && matches!(
+            job.status.as_str(),
+            "queued" | "running" | "cancel_requested"
+        )
+        && let Ok(_permit) = state.waiting.try_acquire()
+    {
+        // Subscribe before reading status so a completion cannot fall between the two.
+        let signal = async {
+            while let Ok(completed) = events.recv().await {
+                if completed == id {
+                    break;
+                }
+            }
+        };
+        let _ = timeout(Duration::from_secs(2), signal).await;
+        waited = true;
+        job = owned_job(&state, &owner, id).await?;
+    }
     let status = if expired(&job) {
         "expired"
     } else {
@@ -886,7 +929,7 @@ async fn job_status(
         data["finished_at"] = json!(time(finished));
     }
     if matches!(status, "queued" | "running" | "cancel_requested") {
-        data["poll_after_ms"] = json!(1000);
+        data["poll_after_ms"] = json!(if waited { 0 } else { 1000 });
     }
     if let Some(code) = job.error {
         data["error"] = json!({"code":code});

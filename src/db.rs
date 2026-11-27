@@ -612,7 +612,7 @@ impl Db {
             let tx = conn.transaction()?;
             tx.execute("UPDATE jobs SET status='expired' WHERE result_path IS NOT NULL AND expires<=?1 AND status='succeeded'", [stamp])?;
             tx.execute("DELETE FROM tokens WHERE expires<=?1", [stamp])?;
-            tx.execute("DELETE FROM queue_activity WHERE left_ms < ?1", [(stamp - 120) * 1000])?;
+            tx.execute("DELETE FROM queue_activity WHERE left_ms < ?1", [(stamp - RECORD_TTL) * 1000])?;
             tx.execute("DELETE FROM idempotency WHERE expires<=?1", [stamp])?;
             tx.execute("DELETE FROM jobs WHERE finished<=?1 AND result_path IS NULL AND (source_object IS NOT NULL OR source_removed=1)", [stamp - RECORD_TTL])?;
             tx.execute("DELETE FROM objects WHERE removed=1 AND deleted<=?1", [stamp - RECORD_TTL])?;

@@ -43,6 +43,7 @@ impl Lane {
     ) -> Option<&'a Job> {
         let mut seen = HashSet::new();
         let first: Vec<_> = queued
+            .filter(|job| job.source.image.estimated_memory() <= allowance)
             .filter(|job| seen.insert(job.owner.as_str()))
             .collect();
         self.score.retain(|owner, _| seen.contains(owner.as_str()));
@@ -51,7 +52,6 @@ impl Lane {
         }
         let best = first
             .iter()
-            .filter(|job| job.source.image.estimated_memory() <= allowance)
             .min_by_key(|job| (self.score[&job.owner], job.queued, &job.id))
             .copied();
         if let Some(job) = best {
@@ -328,6 +328,7 @@ async fn execute(state: &App, job: &Job) {
                 .await;
         }
     }
+    let _ = state.completed.send(job.id.clone());
 }
 
 pub async fn cleanup(state: Arc<App>) {
