@@ -1,5 +1,5 @@
 use crate::{
-    db::{Db, Idempotency, PublicStats, Reject},
+    db::{Db, Idempotency, PublicStats, QueueActivity, Reject},
     engine::{Engine, Failure, Staged, persist},
     model::{
         Blob, Config, Destination, Format, Job, MAX_INPUT, MIN_TARGET, Object, ObjectOptions,
@@ -52,6 +52,7 @@ pub struct App {
     auth_rate: Mutex<(Instant, u32)>,
     dummy_password: String,
     stats: tokio::sync::Mutex<Option<(Instant, Arc<PublicStats>)>>,
+    queue_activity: tokio::sync::Mutex<Option<QueueActivity>>,
 }
 
 impl App {
@@ -69,6 +70,7 @@ impl App {
             auth_rate: Mutex::new((Instant::now(), 0)),
             dummy_password: hash_password(&id())?,
             stats: tokio::sync::Mutex::new(None),
+            queue_activity: tokio::sync::Mutex::new(None),
             config,
             db,
             engine,
@@ -255,6 +257,7 @@ pub fn router(state: Arc<App>) -> Router {
         .route("/livez", get(|| async { StatusCode::NO_CONTENT }))
         .route("/readyz", get(ready))
         .route("/stats.json", get(public_stats))
+        .route("/activity.json", get(queue_activity))
         .route("/v1/credentials", post(register))
         .route("/v1/tokens", post(token))
         .route("/v1/credentials/me/password", post(rotate))
@@ -293,6 +296,26 @@ async fn public_stats(State(state): State<Arc<App>>) -> Result<Response> {
         Json(snapshot.as_ref()),
     )
         .into_response())
+}
+
+async fn queue_activity(State(state): State<Arc<App>>) -> Result<Response> {
+    let sample = {
+        let mut cache = state.queue_activity.lock().await;
+        let window_start = now() - 1;
+        match *cache {
+            Some(sample) if sample.window_start == window_start => sample,
+            _ => {
+                let sample = state
+                    .db
+                    .queue_activity(window_start)
+                    .await
+                    .map_err(database)?;
+                *cache = Some(sample);
+                sample
+            }
+        }
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(sample)).into_response())
 }
 
 async fn ready(State(state): State<Arc<App>>) -> Result<StatusCode> {

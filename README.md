@@ -71,6 +71,8 @@ python3 tests/smoke.py
 
 保存接口返回的 `object_id` 和 `public_url`。页面可使用已经公开发布的图片地址 `https://img.syntrofic.com/i/...`。转换结果需要长期使用时，任务的 `destination.type` 设为 `object`。运行配置和接入约定见 [Syntrofic 内部部署文档](https://github.com/syntrofic/secret/tree/main/services/image-service)。
 
-[公开统计页](https://img.syntrofic.com/)使用 React 与 Astryx。页面每分钟读取一次 `GET /stats.json`，显示长期图片和临时结果占用、累计成功转换、平均处理时长和队列总量。存储字节数不含数据库和在处理的暂存文件。平均时长统计成功任务的处理阶段，不含排队。成功计数在状态提交的同一个 SQLite 事务内累加，临时结果清理与服务重启不会清零。统计接口输出全站汇总。
+[公开统计页](https://image-status.syntrofic.com/)使用 React 与 Astryx 官方 Neutral 主题及组件。页面每分钟读取 `GET /stats.json` 刷新总存储占用、累计成功转换和平均处理时长。存储字节数包含长期图片及临时结果，平均时长统计成功任务的处理阶段。成功计数与状态在同一个 SQLite 事务内提交，临时结果清理与服务重启后会保留累计数据。
 
-在 `dashboard/` 运行 `npm ci` 和 `npm run build` 生成 `dist/`。生产由 Caddy 提供静态文件并把 `/stats.json` 转发给 Rust 服务。本地 `npm run dev` 会代理到监听 18180 的 Rust 服务。
+`GET /activity.json` 提供上一个完整秒的排队和处理中任务数。任务在该秒内经过相应状态即计入，秒内重试按任务和状态去重。页面每秒刷新这两项。两个接口仅提供全站汇总。公开图片使用 `https://img.syntrofic.com/i/...`。
+
+在 `dashboard/` 运行 `npm ci` 和 `npm run build` 生成 `dist/`。生产由 Caddy 提供静态文件并把两个统计接口转发给 Rust 服务。本地 `npm run dev` 会代理到监听 18180 的 Rust 服务。

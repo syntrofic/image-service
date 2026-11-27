@@ -45,6 +45,39 @@ CREATE INDEX IF NOT EXISTS jobs_source_object ON jobs(source_object, status);
 CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs(expires) WHERE result_path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS jobs_source_cleanup ON jobs(finished) WHERE source_object IS NULL AND source_removed=0 AND finished IS NOT NULL;
 CREATE INDEX IF NOT EXISTS objects_cleanup ON objects(deleted) WHERE deleted IS NOT NULL AND removed=0;
+CREATE TABLE IF NOT EXISTS queue_activity (
+    job_id TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK(stage IN ('queued','running')),
+    entered_ms INTEGER NOT NULL,
+    left_ms INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS queue_activity_open ON queue_activity(job_id) WHERE left_ms IS NULL;
+CREATE INDEX IF NOT EXISTS queue_activity_recent ON queue_activity(left_ms) WHERE left_ms IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS record_queue_entry AFTER INSERT ON jobs
+WHEN NEW.status IN ('queued','running','cancel_requested')
+BEGIN
+    INSERT INTO queue_activity(job_id,stage,entered_ms)
+    VALUES (NEW.id, CASE WHEN NEW.status='queued' THEN 'queued' ELSE 'running' END,
+            CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER));
+END;
+CREATE TRIGGER IF NOT EXISTS record_queue_change AFTER UPDATE OF status ON jobs
+WHEN (CASE WHEN OLD.status='cancel_requested' THEN 'running' ELSE OLD.status END)
+  <> (CASE WHEN NEW.status='cancel_requested' THEN 'running' ELSE NEW.status END)
+AND (OLD.status IN ('queued','running','cancel_requested') OR NEW.status IN ('queued','running','cancel_requested'))
+BEGIN
+    UPDATE queue_activity
+    SET left_ms=CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)
+    WHERE job_id=NEW.id AND left_ms IS NULL;
+    INSERT INTO queue_activity(job_id,stage,entered_ms)
+    SELECT NEW.id, CASE WHEN NEW.status='queued' THEN 'queued' ELSE 'running' END,
+           CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)
+    WHERE NEW.status IN ('queued','running','cancel_requested');
+END;
+INSERT OR IGNORE INTO queue_activity(job_id,stage,entered_ms)
+    SELECT id, CASE WHEN status='queued' THEN 'queued' ELSE 'running' END,
+           CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)
+    FROM jobs WHERE status IN ('queued','running','cancel_requested');
+
 CREATE TABLE IF NOT EXISTS conversion_totals (
     id INTEGER PRIMARY KEY CHECK (id=1),
     completed INTEGER NOT NULL, timed INTEGER NOT NULL, elapsed_us INTEGER NOT NULL
@@ -122,6 +155,13 @@ pub struct PublicStats {
     pub queued: u64,
     pub running: u64,
     pub sampled_at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct QueueActivity {
+    pub window_start: i64,
+    pub queued: u64,
+    pub running: u64,
 }
 
 pub struct Removal {
@@ -250,6 +290,11 @@ impl Db {
 
     pub async fn usage(&self, owner: String) -> Result<Usage> {
         self.call(move |conn| usage(conn, &owner)).await
+    }
+
+    pub async fn queue_activity(&self, window_start: i64) -> Result<QueueActivity> {
+        self.call(move |conn| read_queue_activity(conn, window_start))
+            .await
     }
 
     pub async fn public_stats(&self) -> Result<PublicStats> {
@@ -507,6 +552,7 @@ impl Db {
             let tx = conn.transaction()?;
             tx.execute("UPDATE jobs SET status='expired' WHERE result_path IS NOT NULL AND expires<=?1 AND status='succeeded'", [stamp])?;
             tx.execute("DELETE FROM tokens WHERE expires<=?1", [stamp])?;
+            tx.execute("DELETE FROM queue_activity WHERE left_ms < ?1", [(stamp - 120) * 1000])?;
             tx.execute("DELETE FROM idempotency WHERE expires<=?1", [stamp])?;
             tx.execute("DELETE FROM jobs WHERE finished<=?1 AND result_path IS NULL AND (source_object IS NOT NULL OR source_removed=1)", [stamp - RECORD_TTL])?;
             tx.execute("DELETE FROM objects WHERE removed=1 AND deleted<=?1", [stamp - RECORD_TTL])?;
@@ -737,4 +783,96 @@ fn decode<T: DeserializeOwned>(i: usize, value: &str) -> rusqlite::Result<T> {
     serde_json::from_str(value).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(error))
     })
+}
+
+fn read_queue_activity(conn: &Connection, window_start: i64) -> Result<QueueActivity> {
+    // A job can move through the same stage more than once if it is retried.
+    // UNION keeps each job/stage pair unique within the sampled second.
+    let (queued, running): (i64, i64) = conn.query_row(
+        "WITH seen AS (
+            SELECT job_id,stage FROM queue_activity WHERE left_ms IS NULL AND entered_ms < ?2
+            UNION
+            SELECT job_id,stage FROM queue_activity WHERE left_ms >= ?1 AND entered_ms < ?2
+        )
+        SELECT COALESCE(SUM(stage='queued'),0), COALESCE(SUM(stage='running'),0) FROM seen",
+        params![window_start * 1000, (window_start + 1) * 1000],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(QueueActivity {
+        window_start,
+        queued: queued as u64,
+        running: running as u64,
+    })
+}
+
+#[cfg(test)]
+mod queue_activity_tests {
+    use super::*;
+
+    #[test]
+    fn samples_a_complete_second_and_deduplicates_retries() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO queue_activity(job_id,stage,entered_ms,left_ms) VALUES
+              ('short','queued',10010,10020),
+              ('short','running',10020,10080),
+              ('short','running',10200,10250),
+              ('older','queued',9800,10120),
+              ('running','running',9900,NULL),
+              ('waiting','queued',10040,NULL),
+              ('future','queued',11000,NULL),
+              ('past','running',9300,9999);",
+        )?;
+        assert_eq!(
+            read_queue_activity(&db, 10)?,
+            QueueActivity {
+                window_start: 10,
+                queued: 3,
+                running: 2
+            }
+        );
+        assert_eq!(
+            read_queue_activity(&db, 11)?,
+            QueueActivity {
+                window_start: 11,
+                queued: 2,
+                running: 1
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn triggers_record_short_jobs_and_keep_canceling_jobs_in_processing() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO credentials VALUES('owner','owner','hash');
+             INSERT INTO jobs(id,owner,source,source_path,options,status,heavy,queued,deadline,reserve,permanent)
+               VALUES('job','owner','{}','input','{}','queued',0,0,0,0,0);
+             UPDATE jobs SET status='running' WHERE id='job';
+             UPDATE jobs SET status='cancel_requested' WHERE id='job';
+             UPDATE jobs SET status='canceled' WHERE id='job';",
+        )?;
+        let periods: i64 = db.query_row(
+            "SELECT COUNT(*) FROM queue_activity WHERE left_ms IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(periods, 2);
+        let first: i64 =
+            db.query_row("SELECT MIN(entered_ms)/1000 FROM queue_activity", [], |r| {
+                r.get(0)
+            })?;
+        let last: i64 = db.query_row("SELECT MAX(left_ms)/1000 FROM queue_activity", [], |r| {
+            r.get(0)
+        })?;
+        let samples = (first..=last)
+            .map(|second| read_queue_activity(&db, second))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(samples.iter().any(|sample| sample.queued == 1));
+        assert!(samples.iter().any(|sample| sample.running == 1));
+        Ok(())
+    }
 }
