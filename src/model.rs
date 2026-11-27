@@ -281,6 +281,8 @@ pub enum Visibility {
 pub struct Compression {
     pub quality: Option<u8>,
     pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_32px_blocks: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

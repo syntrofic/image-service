@@ -755,6 +755,9 @@ fn check_options(state: &App, options: &Options) -> Result<()> {
     {
         return Err(error(422, "invalid_target_size"));
     }
+    if compression.max_32px_blocks == Some(0) {
+        return Err(error(422, "invalid_output_block_limit"));
+    }
     if let Destination::Object {
         visibility,
         quota_account_id,

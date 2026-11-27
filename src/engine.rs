@@ -176,41 +176,60 @@ impl Engine {
         let format = job.options.format;
         let target = job.options.compression.max_bytes;
         let quality = job.options.compression.quality;
-        let maximum = if format == Format::Webp {
+        let format_limit = if format == Format::Webp {
             16_383
         } else {
             u32::MAX
         };
-        let source_image = &job.source.image;
-        if source_image.width <= maximum && source_image.height <= maximum {
-            if self.try_size(job, candidate, quality, target, None).await? {
-                return self.output(candidate, format).await;
-            }
-        } else if target.is_none() {
+        let block_limit = job.options.compression.max_32px_blocks;
+        let source = &job.source.image;
+        let longest = source.width.max(source.height);
+        let bound = block_limit.map_or(longest.min(format_limit), |blocks| {
+            longest_edge_for_blocks(source.width, source.height, format_limit, blocks)
+        });
+        let scale = (bound < longest).then_some(bound);
+        if target.is_none() && scale.is_some() && block_limit.is_none() {
             return Err(Failure("output_dimensions_unsupported"));
         }
-
-        if let Some(target) = target {
-            let longest = source_image.width.max(source_image.height);
-            let mut bound = longest.min(maximum);
-            if bound == longest {
-                bound = (u64::from(bound) * 72 / 100).max(1) as u32;
-            }
-            for _ in 0..9 {
+        if self
+            .try_size(job, candidate, quality, target, scale)
+            .await?
+        {
+            return self.checked_output(candidate, format, block_limit).await;
+        }
+        if target.is_some() {
+            let mut smaller = reduce(bound);
+            let attempts = if scale.is_some() { 8 } else { 9 };
+            for _ in 0..attempts {
                 if self
-                    .try_size(job, candidate, None, Some(target), Some(bound))
+                    .try_size(job, candidate, None, target, Some(smaller))
                     .await?
                 {
-                    return self.output(candidate, format).await;
+                    return self.checked_output(candidate, format, block_limit).await;
                 }
-                if bound <= 1 {
+                if smaller == 1 {
                     break;
                 }
-                bound = (u64::from(bound) * 72 / 100).max(1) as u32;
+                smaller = reduce(smaller);
             }
             return Err(Failure("target_search_exhausted"));
         }
         Err(Failure("encoding_failed_or_output_limit"))
+    }
+
+    async fn checked_output(
+        &self,
+        candidate: &str,
+        format: Format,
+        max_blocks: Option<u32>,
+    ) -> Result<Blob, Failure> {
+        let output = self.output(candidate, format).await?;
+        if max_blocks
+            .is_some_and(|limit| blocks(output.image.width, output.image.height) > u64::from(limit))
+        {
+            return Err(Failure("output_dimensions_unsupported"));
+        }
+        Ok(output)
     }
 
     async fn try_size(
@@ -597,5 +616,44 @@ fn check_chunks(mut bytes: &[u8], webp: bool) -> Result<(), Failure> {
         Ok(())
     } else {
         Err(Failure("invalid_image"))
+    }
+}
+
+fn blocks(width: u32, height: u32) -> u64 {
+    u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32))
+}
+
+fn longest_edge_for_blocks(width: u32, height: u32, maximum: u32, limit: u32) -> u32 {
+    let longest = width.max(height);
+    let shortest = width.min(height);
+    let (mut low, mut high) = (1, longest.min(maximum));
+    while low < high {
+        let edge = low + (high - low).div_ceil(2);
+        // Round up so the predicted footprint also bounds the rounded libvips output.
+        let short = (u64::from(edge) * u64::from(shortest)).div_ceil(u64::from(longest)) as u32;
+        if blocks(edge, short) <= u64::from(limit) {
+            low = edge;
+        } else {
+            high = edge - 1;
+        }
+    }
+    low
+}
+
+fn reduce(edge: u32) -> u32 {
+    (u64::from(edge) * 72 / 100).max(1) as u32
+}
+
+#[cfg(test)]
+mod output_dimensions_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_the_largest_edge_that_fits_the_block_budget() {
+        assert_eq!(longest_edge_for_blocks(3840, 2160, 16383, 10000), 3840);
+        assert_eq!(longest_edge_for_blocks(6000, 6000, 16383, 10000), 3200);
+        assert_eq!(longest_edge_for_blocks(500, 10000, 16383, 10000), 10000);
+        assert_eq!(longest_edge_for_blocks(10000, 500, 16383, 10000), 10000);
+        assert_eq!(longest_edge_for_blocks(4000, 4000, 16383, 1), 32);
     }
 }

@@ -47,6 +47,8 @@ IMAGE_DATA=./data IMAGE_LISTEN=127.0.0.1:8080 ./target/release/image-service
 }
 ```
 
+可选的 `compression.max_32px_blocks` 限制成品占据的 32×32 像素块总数，按两边各向上取整后相乘。它可以与 `max_bytes` 一起使用。图片超出尺寸限制时等比缩小。
+
 原图限制为 20,000,000 字节。目标体积模式保存能满足约束的图片，原尺寸的编码尝试均超限时再等比缩小。文件名和资源 URL 由服务生成。用 `GET /v1/capabilities` 查询本次部署可读、可写和可指定画质的格式。
 
 为应用的登录账号计量时，在转换任务的 `destination` 里附加 `quota_account_id`，值是应用服务根据登录身份确定的规范 UUID。每个项目凭据下的每个账号默认最多使用 500,000,000 字节，按转换后实际入库的字节数计量。管理员可在 `IMAGE_ACCOUNT_OBJECT_BYTES_OVERRIDES` 为单个项目凭据提高或降低该限额。已满的账号提交返回 `409`，若并发任务在入库时才超出配额，任务失败并返回 `account_storage_quota_exceeded`。项目级容量和并发限制同时生效。使用同一个项目凭据调用 `GET /v1/usage/accounts/{id}` 读取 `used_bytes` 和 `limit_bytes`。回收删除的对象后释放占用。配额查询读取 SQLite 汇总行。
