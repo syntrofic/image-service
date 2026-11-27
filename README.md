@@ -26,6 +26,7 @@ IMAGE_DATA=./data IMAGE_LISTEN=127.0.0.1:8080 ./target/release/image-service
 | `IMAGE_PER_CREDENTIAL_JOBS`、`IMAGE_PER_CREDENTIAL_RUNNING` | 8、2 | 单凭据未完成任务数和同时执行数 |
 | `IMAGE_WORKING_MEMORY`、`IMAGE_MAX_PIXELS` | 3,000,000,000、64,000,000 | 解码后的估算内存预算和像素上限 |
 | `IMAGE_OBJECT_BYTES`、`IMAGE_OBJECT_COUNT` | 10,000,000,000、50,000 | 每个凭据的长期对象配额 |
+| `IMAGE_ACCOUNT_OBJECT_BYTES_OVERRIDES` | `{}` | JSON 对象，以项目凭据 UUID 为键，为该项目的每个账号指定字节限额 |
 | `IMAGE_TEMP_BYTES`、`IMAGE_PER_CREDENTIAL_TEMP_BYTES` | 2,000,000,000、512,000,000 | 全局和单凭据的临时结果配额 |
 | `IMAGE_MAX_OUTPUT` | 64,000,000 | 服务允许生成的单个输出最大字节数 |
 
@@ -48,7 +49,7 @@ IMAGE_DATA=./data IMAGE_LISTEN=127.0.0.1:8080 ./target/release/image-service
 
 原图限制为 20,000,000 字节。目标体积模式保存能满足约束的图片，原尺寸的编码尝试均超限时再等比缩小。文件名和资源 URL 由服务生成。用 `GET /v1/capabilities` 查询本次部署可读、可写和可指定画质的格式。
 
-为应用的登录账号计量时，在转换任务的 `destination` 里附加 `quota_account_id`，值是应用服务根据登录身份确定的规范 UUID。每个项目凭据下的每个账号最多使用 500,000,000 字节，按转换后实际入库的字节数计量。已满的账号提交返回 `409`，若并发任务在入库时才超出配额，任务失败并返回 `account_storage_quota_exceeded`。项目级容量和并发限制同时生效。使用同一个项目凭据调用 `GET /v1/usage/accounts/{id}` 读取 `used_bytes` 和 `limit_bytes`。回收删除的对象后释放占用。配额查询读取 SQLite 汇总行。
+为应用的登录账号计量时，在转换任务的 `destination` 里附加 `quota_account_id`，值是应用服务根据登录身份确定的规范 UUID。每个项目凭据下的每个账号默认最多使用 500,000,000 字节，按转换后实际入库的字节数计量。管理员可在 `IMAGE_ACCOUNT_OBJECT_BYTES_OVERRIDES` 为单个项目凭据提高或降低该限额。已满的账号提交返回 `409`，若并发任务在入库时才超出配额，任务失败并返回 `account_storage_quota_exceeded`。项目级容量和并发限制同时生效。使用同一个项目凭据调用 `GET /v1/usage/accounts/{id}` 读取 `used_bytes` 和 `limit_bytes`。回收删除的对象后释放占用。配额查询读取 SQLite 汇总行。
 
 升级时，服务启动会一次性迁移现有 SQLite 数据库并补齐项目级用量。升级前备份数据目录。旧对象保持原有归属及可见性，计入项目用量。回退到旧版前，确保带 `quota_account_id` 的存量转换任务均已结束，并先停用提交该字段的调用方。
 

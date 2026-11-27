@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use std::{env, fmt, net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{collections::HashMap, env, fmt, net::SocketAddr, path::PathBuf, str::FromStr};
 use uuid::Uuid;
 
 pub const MAX_INPUT: u64 = 20_000_000;
@@ -38,6 +38,7 @@ pub struct Config {
     pub disk_headroom: u64,
     pub object_bytes: u64,
     pub object_count: usize,
+    pub account_object_bytes_overrides: HashMap<String, u64>,
     pub temporary_bytes: u64,
     pub credential_temporary_bytes: u64,
     pub queue_seconds: i64,
@@ -94,6 +95,7 @@ impl Config {
             disk_headroom: var("IMAGE_DISK_HEADROOM", 256_000_000)?,
             object_bytes: var("IMAGE_OBJECT_BYTES", 10_000_000_000)?,
             object_count: var("IMAGE_OBJECT_COUNT", 50_000)?,
+            account_object_bytes_overrides: account_object_bytes_overrides()?,
             temporary_bytes: var("IMAGE_TEMP_BYTES", 2_000_000_000)?,
             credential_temporary_bytes: var("IMAGE_PER_CREDENTIAL_TEMP_BYTES", 512_000_000)?,
             queue_seconds: var("IMAGE_QUEUE_SECONDS", 120)?,
@@ -126,6 +128,19 @@ impl Config {
         );
         Ok(out)
     }
+}
+
+fn account_object_bytes_overrides() -> Result<HashMap<String, u64>> {
+    let value = var("IMAGE_ACCOUNT_OBJECT_BYTES_OVERRIDES", "{}".to_owned())?;
+    let overrides: HashMap<String, u64> =
+        serde_json::from_str(&value).context("Invalid IMAGE_ACCOUNT_OBJECT_BYTES_OVERRIDES")?;
+    ensure!(
+        overrides
+            .iter()
+            .all(|(id, limit)| valid_id(id) && *limit > 0 && *limit <= i64::MAX as u64),
+        "Account quota overrides require credential UUIDs and positive SQLite-compatible byte limits"
+    );
+    Ok(overrides)
 }
 
 fn var<T: FromStr>(key: &str, default: T) -> Result<T>

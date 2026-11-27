@@ -2,9 +2,8 @@ use crate::{
     db::{Db, Idempotency, PublicStats, QueueActivity, Reject},
     engine::{Engine, Failure, Staged, persist},
     model::{
-        ACCOUNT_OBJECT_BYTES, Blob, Config, Destination, Format, Job, MAX_INPUT, MIN_TARGET,
-        Object, ObjectOptions, Options, TOKEN_TTL, Visibility, id, now, object_relative, time,
-        valid_id,
+        Blob, Config, Destination, Format, Job, MAX_INPUT, MIN_TARGET, Object, ObjectOptions,
+        Options, TOKEN_TTL, Visibility, id, now, object_relative, time, valid_id,
     },
 };
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -560,10 +559,11 @@ async fn account_usage(
     if !valid_id(&id) {
         return Err(error(422, "invalid_quota_account_id"));
     }
+    let limit = state.db.account_limit(&owner);
     let used = state.db.account_usage(owner, id).await.map_err(database)?;
     Ok(json_response(
         StatusCode::OK,
-        json!({"used_bytes": used, "limit_bytes": ACCOUNT_OBJECT_BYTES}),
+        json!({"used_bytes": used, "limit_bytes": limit}),
     ))
 }
 

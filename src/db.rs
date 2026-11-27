@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -130,6 +130,7 @@ END;
 pub struct Db {
     inner: Arc<Mutex<Connection>>,
     waiting: Arc<Semaphore>,
+    account_limits: Arc<HashMap<String, u64>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,7 +214,7 @@ pub enum RemovalKind {
 }
 
 impl Db {
-    pub fn open(path: PathBuf) -> Result<Self> {
+    pub fn open(path: PathBuf, account_limits: HashMap<String, u64>) -> Result<Self> {
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(3))?;
         conn.execute_batch(
@@ -224,6 +225,7 @@ impl Db {
         Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
             waiting: Arc::new(Semaphore::new(12)),
+            account_limits: Arc::new(account_limits),
         })
     }
 
@@ -329,6 +331,10 @@ impl Db {
         self.call(move |conn| usage(conn, &owner)).await
     }
 
+    pub fn account_limit(&self, owner: &str) -> u64 {
+        account_limit(&self.account_limits, owner)
+    }
+
     pub async fn account_usage(&self, owner: String, account_id: String) -> Result<u64> {
         self.call(move |conn| object_usage(conn, &owner, &account_id).map(|(bytes, _)| bytes))
             .await
@@ -373,6 +379,7 @@ impl Db {
         job: Job,
         idem: Option<Idempotency>,
     ) -> Result<String> {
+        let account_limit = self.account_limit(&job.owner);
         self.call(move |conn| {
             let tx = conn.transaction()?;
             if let Some(id) = replay(&tx, &job.owner, "jobs", idem.as_ref())? {
@@ -393,7 +400,7 @@ impl Db {
             let permanent = matches!(job.options.destination, Destination::Object { .. });
             if permanent {
                 if let Destination::Object { quota_account_id: Some(account_id), .. } = &job.options.destination {
-                    ensure!(account_has_room(&tx, &job.owner, account_id, 1)?, Reject::AccountQuota);
+                    ensure!(account_has_room(&tx, &job.owner, account_id, 1, account_limit)?, Reject::AccountQuota);
                 }
                 object_room(&tx, &config, &job.owner, &used, reserve)?;
             } else {
@@ -475,6 +482,7 @@ impl Db {
     }
 
     pub async fn finish(&self, id: String, attempt: u32, outcome: Outcome) -> Result<Finalized> {
+        let account_limits = Arc::clone(&self.account_limits);
         self.call(move |conn| {
             let tx = conn.transaction()?;
             let Some(job) = job(&tx, &id)? else { return Ok(Finalized::Stale); };
@@ -497,7 +505,7 @@ impl Db {
                     }
                     Outcome::Permanent(object, elapsed) => {
                         if let Some(account_id) = &object.quota_account_id
-                            && !account_has_room(&tx, &object.owner, account_id, object.blob.bytes)?
+                            && !account_has_room(&tx, &object.owner, account_id, object.blob.bytes, account_limit(&account_limits, &object.owner))?
                         {
                             tx.execute("UPDATE jobs SET status='failed',finished=?1,error='account_storage_quota_exceeded' WHERE id=?2", params![stamp, id])?;
                             tx.commit()?;
@@ -694,9 +702,22 @@ fn object_usage(conn: &Connection, owner: &str, account_id: &str) -> Result<(u64
     Ok(row.unwrap_or_default())
 }
 
-fn account_has_room(conn: &Connection, owner: &str, account_id: &str, bytes: u64) -> Result<bool> {
+fn account_limit(overrides: &HashMap<String, u64>, owner: &str) -> u64 {
+    overrides
+        .get(owner)
+        .copied()
+        .unwrap_or(ACCOUNT_OBJECT_BYTES)
+}
+
+fn account_has_room(
+    conn: &Connection,
+    owner: &str,
+    account_id: &str,
+    bytes: u64,
+    limit: u64,
+) -> Result<bool> {
     let (used, _) = object_usage(conn, owner, account_id)?;
-    Ok(used.saturating_add(bytes) <= ACCOUNT_OBJECT_BYTES)
+    Ok(used.saturating_add(bytes) <= limit)
 }
 
 fn object_room(
@@ -922,6 +943,7 @@ mod object_usage_tests {
 
     #[tokio::test]
     async fn only_one_concurrent_publication_can_fill_the_account() -> Result<()> {
+        let override_bytes = 7_464_800_000_u64;
         let mut conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         migrate_object_usage(&mut conn)?;
@@ -929,7 +951,7 @@ mod object_usage_tests {
         conn.execute(
             "INSERT INTO objects(id,owner,blob,path,bytes,visibility,created,quota_account_id)
              VALUES('existing','project','{}','existing',?1,1,0,'account')",
-            [ACCOUNT_OBJECT_BYTES as i64 - 75],
+            [override_bytes as i64 - 75],
         )?;
         let blob = Blob {
             relative: String::new(),
@@ -953,6 +975,7 @@ mod object_usage_tests {
         let db = Db {
             inner: Arc::new(Mutex::new(conn)),
             waiting: Arc::new(Semaphore::new(2)),
+            account_limits: Arc::new(HashMap::from([("project".into(), override_bytes)])),
         };
         let publication = |id: &str| {
             let mut blob = blob.clone();
@@ -982,8 +1005,10 @@ mod object_usage_tests {
         ));
         assert_eq!(
             db.account_usage("project".into(), "account".into()).await?,
-            ACCOUNT_OBJECT_BYTES
+            override_bytes
         );
+        assert_eq!(db.account_limit("project"), override_bytes);
+        assert_eq!(db.account_limit("other"), ACCOUNT_OBJECT_BYTES);
         assert_eq!(db.account_usage("project".into(), "other".into()).await?, 0);
         let mut failed = 0;
         for id in ["one", "two"] {

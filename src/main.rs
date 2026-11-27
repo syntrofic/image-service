@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
-    let config = model::Config::load()?;
+    let mut config = model::Config::load()?;
     fs2::available_space(&config.data).context("Read free space on the data volume")?;
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -28,7 +28,10 @@ async fn main() -> Result<()> {
         engine.can_write(model::Format::Webp),
         "libvips must support WebP output"
     );
-    let db = db::Db::open(config.data.join("metadata.sqlite"))?;
+    let db = db::Db::open(
+        config.data.join("metadata.sqlite"),
+        std::mem::take(&mut config.account_object_bytes_overrides),
+    )?;
     db.recover().await?;
     let shutdown = CancellationToken::new();
     let state = Arc::new(api::App::new(config, db, engine, shutdown.clone())?);
