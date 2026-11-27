@@ -45,6 +45,12 @@ CREATE INDEX IF NOT EXISTS jobs_source_object ON jobs(source_object, status);
 CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs(expires) WHERE result_path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS jobs_source_cleanup ON jobs(finished) WHERE source_object IS NULL AND source_removed=0 AND finished IS NOT NULL;
 CREATE INDEX IF NOT EXISTS objects_cleanup ON objects(deleted) WHERE deleted IS NOT NULL AND removed=0;
+CREATE TABLE IF NOT EXISTS conversion_totals (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    completed INTEGER NOT NULL, timed INTEGER NOT NULL, elapsed_us INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO conversion_totals
+    SELECT 1,COUNT(*),0,0 FROM jobs WHERE status IN ('succeeded','expired');
 CREATE TABLE IF NOT EXISTS idempotency (
     owner TEXT NOT NULL, endpoint TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL,
     resource TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(owner, endpoint, key)
@@ -94,8 +100,8 @@ pub struct Usage {
 }
 
 pub enum Outcome {
-    Temporary(Blob),
-    Permanent(Object),
+    Temporary(Blob, i64),
+    Permanent(Object, i64),
     Failed(&'static str),
 }
 
@@ -103,6 +109,19 @@ pub enum Finalized {
     Published,
     Terminal,
     Stale,
+}
+
+#[derive(Serialize)]
+pub struct PublicStats {
+    pub stored_bytes: u64,
+    pub permanent_bytes: u64,
+    pub temporary_bytes: u64,
+    pub permanent_images: u64,
+    pub completed_conversions: u64,
+    pub average_conversion_ms: Option<f64>,
+    pub queued: u64,
+    pub running: u64,
+    pub sampled_at: String,
 }
 
 pub struct Removal {
@@ -233,6 +252,34 @@ impl Db {
         self.call(move |conn| usage(conn, &owner)).await
     }
 
+    pub async fn public_stats(&self) -> Result<PublicStats> {
+        self.call(|conn| {
+            let (permanent_bytes, permanent_images, temporary_bytes, completed, timed, elapsed, queued, running): (i64,i64,i64,i64,i64,i64,i64,i64) =
+                conn.query_row(
+                    "SELECT
+                        (SELECT COALESCE(SUM(bytes),0) FROM objects WHERE removed=0),
+                        (SELECT COUNT(*) FROM objects WHERE deleted IS NULL),
+                        (SELECT COALESCE(SUM(result_bytes),0) FROM jobs WHERE result_path IS NOT NULL),
+                        completed,timed,elapsed_us,
+                        (SELECT COUNT(*) FROM jobs WHERE status='queued'),
+                        (SELECT COUNT(*) FROM jobs WHERE status IN ('running','cancel_requested'))
+                    FROM conversion_totals WHERE id=1",
+                    [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)),
+                )?;
+            Ok(PublicStats {
+                stored_bytes: (permanent_bytes + temporary_bytes) as u64,
+                permanent_bytes: permanent_bytes as u64,
+                temporary_bytes: temporary_bytes as u64,
+                permanent_images: permanent_images as u64,
+                completed_conversions: completed as u64,
+                average_conversion_ms: (timed > 0).then(|| elapsed as f64 / timed as f64 / 1000.0),
+                queued: queued as u64,
+                running: running as u64,
+                sampled_at: crate::model::time(now()),
+            })
+        }).await
+    }
+
     pub async fn submit(
         &self,
         config: Config,
@@ -350,16 +397,18 @@ impl Db {
                 Finalized::Terminal
             } else {
                 match outcome {
-                    Outcome::Temporary(blob) => {
+                    Outcome::Temporary(blob, elapsed) => {
                         tx.execute(
                             "UPDATE jobs SET status='succeeded',finished=?1,expires=?2,result=?3,result_path=?4,result_bytes=?5 WHERE id=?6",
                             params![stamp, stamp + RESULT_TTL, serde_json::to_string(&blob)?, blob.relative, blob.bytes as i64, id],
                         )?;
+                        tx.execute("UPDATE conversion_totals SET completed=completed+1,timed=timed+1,elapsed_us=elapsed_us+?1 WHERE id=1", [elapsed])?;
                         Finalized::Published
                     }
-                    Outcome::Permanent(object) => {
+                    Outcome::Permanent(object, elapsed) => {
                         insert_object(&tx, &object)?;
                         tx.execute("UPDATE jobs SET status='succeeded',finished=?1,object_id=?2 WHERE id=?3", params![stamp, object.id, id])?;
+                        tx.execute("UPDATE conversion_totals SET completed=completed+1,timed=timed+1,elapsed_us=elapsed_us+?1 WHERE id=1", [elapsed])?;
                         Finalized::Published
                     }
                     Outcome::Failed(code) => {

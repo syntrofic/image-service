@@ -1,5 +1,5 @@
 use crate::{
-    db::{Db, Idempotency, Reject},
+    db::{Db, Idempotency, PublicStats, Reject},
     engine::{Engine, Failure, Staged, persist},
     model::{
         Blob, Config, Destination, Format, Job, MAX_INPUT, MIN_TARGET, Object, ObjectOptions,
@@ -51,6 +51,7 @@ pub struct App {
     credentials: Arc<Semaphore>,
     auth_rate: Mutex<(Instant, u32)>,
     dummy_password: String,
+    stats: tokio::sync::Mutex<Option<(Instant, Arc<PublicStats>)>>,
 }
 
 impl App {
@@ -67,6 +68,7 @@ impl App {
             credentials: Arc::new(Semaphore::new(2)),
             auth_rate: Mutex::new((Instant::now(), 0)),
             dummy_password: hash_password(&id())?,
+            stats: tokio::sync::Mutex::new(None),
             config,
             db,
             engine,
@@ -252,6 +254,7 @@ pub fn router(state: Arc<App>) -> Router {
     Router::new()
         .route("/livez", get(|| async { StatusCode::NO_CONTENT }))
         .route("/readyz", get(ready))
+        .route("/stats.json", get(public_stats))
         .route("/v1/credentials", post(register))
         .route("/v1/tokens", post(token))
         .route("/v1/credentials/me/password", post(rotate))
@@ -270,6 +273,26 @@ pub fn router(state: Arc<App>) -> Router {
         .route("/i/{filename}", get(public_asset))
         .layer(DefaultBodyLimit::max(MAX_INPUT as usize + 2 * MAX_OPTIONS))
         .with_state(state)
+}
+
+async fn public_stats(State(state): State<Arc<App>>) -> Result<Response> {
+    let snapshot = {
+        let mut cache = state.stats.lock().await;
+        if let Some((when, data)) = &*cache
+            && when.elapsed() < Duration::from_secs(15)
+        {
+            Arc::clone(data)
+        } else {
+            let data = Arc::new(state.db.public_stats().await.map_err(database)?);
+            *cache = Some((Instant::now(), Arc::clone(&data)));
+            data
+        }
+    };
+    Ok((
+        [(header::CACHE_CONTROL, "public, max-age=15")],
+        Json(snapshot.as_ref()),
+    )
+        .into_response())
 }
 
 async fn ready(State(state): State<Arc<App>>) -> Result<StatusCode> {

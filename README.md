@@ -70,3 +70,7 @@ python3 tests/smoke.py
 新项目涉及图片存储或格式转换时，统一接入此图床 HTTP API。每个项目按用途注册独立的名称和密码，由项目后端持有凭据。RackNerd 上的后端通过 `http://127.0.0.1:18180` 接入，其他主机通过受控内网通道接入。
 
 保存接口返回的 `object_id` 和 `public_url`。页面可使用已经公开发布的图片地址 `https://img.syntrofic.com/i/...`。转换结果需要长期使用时，任务的 `destination.type` 设为 `object`。运行配置和接入约定见 [Syntrofic 内部部署文档](https://github.com/syntrofic/secret/tree/main/services/image-service)。
+
+[公开统计页](https://img.syntrofic.com/)使用 React 与 Astryx。页面每分钟读取一次 `GET /stats.json`，显示长期图片和临时结果占用、累计成功转换、平均处理时长和队列总量。存储字节数不含数据库和在处理的暂存文件。平均时长统计成功任务的处理阶段，不含排队。成功计数在状态提交的同一个 SQLite 事务内累加，临时结果清理与服务重启不会清零。统计接口输出全站汇总。
+
+在 `dashboard/` 运行 `npm ci` 和 `npm run build` 生成 `dist/`。生产由 Caddy 提供静态文件并把 `/stats.json` 转发给 Rust 服务。本地 `npm run dev` 会代理到监听 18180 的 Rust 服务。

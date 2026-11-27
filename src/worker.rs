@@ -265,6 +265,7 @@ async fn execute(state: &App, job: &Job) {
     let mut published = None;
     let outcome = match result {
         Ok(mut blob) => {
+            let elapsed_us = start.elapsed().as_micros().min(i64::MAX as u128) as i64;
             let result_id = id();
             let next = match job.options.destination {
                 Destination::Temporary => {
@@ -277,16 +278,19 @@ async fn execute(state: &App, job: &Job) {
                     blob.relative = next.clone();
                     published = Some(next);
                     match job.options.destination {
-                        Destination::Temporary => Outcome::Temporary(blob),
-                        Destination::Object { visibility } => Outcome::Permanent(Object {
-                            id: result_id,
-                            owner: job.owner.clone(),
-                            blob,
-                            visibility,
-                            display_name: None,
-                            created: now(),
-                            deleted: None,
-                        }),
+                        Destination::Temporary => Outcome::Temporary(blob, elapsed_us),
+                        Destination::Object { visibility } => Outcome::Permanent(
+                            Object {
+                                id: result_id,
+                                owner: job.owner.clone(),
+                                blob,
+                                visibility,
+                                display_name: None,
+                                created: now(),
+                                deleted: None,
+                            },
+                            elapsed_us,
+                        ),
                     }
                 }
                 Err(problem) => {
