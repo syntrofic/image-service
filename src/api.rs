@@ -2,8 +2,9 @@ use crate::{
     db::{Db, Idempotency, PublicStats, QueueActivity, Reject},
     engine::{Engine, Failure, Staged, persist},
     model::{
-        Blob, Config, Destination, Format, Job, MAX_INPUT, MIN_TARGET, Object, ObjectOptions,
-        Options, TOKEN_TTL, Visibility, id, now, object_relative, time, valid_id,
+        ACCOUNT_OBJECT_BYTES, Blob, Config, Destination, Format, Job, MAX_INPUT, MIN_TARGET,
+        Object, ObjectOptions, Options, TOKEN_TTL, Visibility, id, now, object_relative, time,
+        valid_id,
     },
 };
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -233,6 +234,7 @@ fn database(value: anyhow::Error) -> ApiError {
         Some(Reject::CredentialLimit) => error(429, "credential_limit"),
         Some(Reject::Busy) => error(503, "service_busy"),
         Some(Reject::Quota) => error(409, "storage_quota_exceeded"),
+        Some(Reject::AccountQuota) => error(409, "account_storage_quota_exceeded"),
         Some(Reject::Conflict) => error(409, "idempotency_conflict"),
         Some(Reject::Missing) => error(404, "not_found"),
         Some(Reject::NameTaken) => error(409, "credential_name_taken"),
@@ -263,6 +265,7 @@ pub fn router(state: Arc<App>) -> Router {
         .route("/v1/credentials/me/password", post(rotate))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/usage", get(usage))
+        .route("/v1/usage/accounts/{id}", get(account_usage))
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", get(job_status))
         .route("/v1/jobs/{id}/cancel", post(cancel))
@@ -548,6 +551,22 @@ async fn usage(State(state): State<Arc<App>>, headers: HeaderMap) -> Result<Resp
     ))
 }
 
+async fn account_usage(
+    State(state): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let owner = authenticate(&state, &headers).await?;
+    if !valid_id(&id) {
+        return Err(error(422, "invalid_quota_account_id"));
+    }
+    let used = state.db.account_usage(owner, id).await.map_err(database)?;
+    Ok(json_response(
+        StatusCode::OK,
+        json!({"used_bytes": used, "limit_bytes": ACCOUNT_OBJECT_BYTES}),
+    ))
+}
+
 fn content_type(headers: &HeaderMap) -> &str {
     headers
         .get(header::CONTENT_TYPE)
@@ -736,14 +755,17 @@ fn check_options(state: &App, options: &Options) -> Result<()> {
     {
         return Err(error(422, "invalid_target_size"));
     }
-    if matches!(
-        options.destination,
-        Destination::Object {
-            visibility: Visibility::Public
-        }
-    ) && !options.format.public_inline()
+    if let Destination::Object {
+        visibility,
+        quota_account_id,
+    } = &options.destination
     {
-        return Err(error(422, "public_format_unsupported"));
+        if *visibility == Visibility::Public && !options.format.public_inline() {
+            return Err(error(422, "public_format_unsupported"));
+        }
+        if quota_account_id.as_deref().is_some_and(|id| !valid_id(id)) {
+            return Err(error(422, "invalid_quota_account_id"));
+        }
     }
     Ok(())
 }
@@ -991,6 +1013,7 @@ async fn upload_object(State(state): State<Arc<App>>, request: Request) -> Resul
         display_name: options.display_name,
         created: now(),
         deleted: None,
+        quota_account_id: None,
     };
     let outcome = state
         .db

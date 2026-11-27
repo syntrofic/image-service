@@ -279,7 +279,10 @@ async fn execute(state: &App, job: &Job) {
                     published = Some(next);
                     match job.options.destination {
                         Destination::Temporary => Outcome::Temporary(blob, elapsed_us),
-                        Destination::Object { visibility } => Outcome::Permanent(
+                        Destination::Object {
+                            visibility,
+                            ref quota_account_id,
+                        } => Outcome::Permanent(
                             Object {
                                 id: result_id,
                                 owner: job.owner.clone(),
@@ -288,6 +291,7 @@ async fn execute(state: &App, job: &Job) {
                                 display_name: None,
                                 created: now(),
                                 deleted: None,
+                                quota_account_id: quota_account_id.clone(),
                             },
                             elapsed_us,
                         ),

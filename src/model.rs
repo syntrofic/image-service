@@ -5,6 +5,7 @@ use std::{env, fmt, net::SocketAddr, path::PathBuf, str::FromStr};
 use uuid::Uuid;
 
 pub const MAX_INPUT: u64 = 20_000_000;
+pub const ACCOUNT_OBJECT_BYTES: u64 = 500_000_000;
 pub const MIN_TARGET: u64 = 500_000;
 pub const RESULT_TTL: i64 = 30 * 60;
 pub const RECORD_TTL: i64 = 24 * 60 * 60;
@@ -275,6 +276,8 @@ pub enum Destination {
     Object {
         #[serde(default)]
         visibility: Visibility,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota_account_id: Option<String>,
     },
 }
 
@@ -337,6 +340,7 @@ pub struct Object {
     pub display_name: Option<String>,
     pub created: i64,
     pub deleted: Option<i64>,
+    pub quota_account_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]

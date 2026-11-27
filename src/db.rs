@@ -1,5 +1,6 @@
 use crate::model::{
-    Blob, Config, Destination, Job, Object, RECORD_TTL, RESULT_TTL, Visibility, now,
+    ACCOUNT_OBJECT_BYTES, Blob, Config, Destination, Job, Object, RECORD_TTL, RESULT_TTL,
+    Visibility, now,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -15,7 +16,8 @@ use tokio::sync::Semaphore;
 
 const LIVE: &str = "('queued','running','cancel_requested')";
 const JOB: &str = "id, owner, source_object, source, options, status, heavy, queued, deadline, attempt, finished, expires, result, object_id, error";
-const OBJECT: &str = "id, owner, blob, visibility, display_name, created, deleted";
+const OBJECT: &str =
+    "id, owner, blob, visibility, display_name, created, deleted, quota_account_id";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS credentials (
     id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, password TEXT NOT NULL
@@ -43,6 +45,7 @@ CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, heavy, queued, id);
 CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner, status);
 CREATE INDEX IF NOT EXISTS jobs_source_object ON jobs(source_object, status);
 CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs(expires) WHERE result_path IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_owner_results ON jobs(owner) WHERE result_path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS jobs_source_cleanup ON jobs(finished) WHERE source_object IS NULL AND source_removed=0 AND finished IS NOT NULL;
 CREATE INDEX IF NOT EXISTS objects_cleanup ON objects(deleted) WHERE deleted IS NOT NULL AND removed=0;
 CREATE TABLE IF NOT EXISTS queue_activity (
@@ -91,6 +94,38 @@ CREATE TABLE IF NOT EXISTS idempotency (
 CREATE INDEX IF NOT EXISTS idempotency_expiry ON idempotency(expires);
 ";
 
+// The empty account ID is the credential's total, including legacy objects.
+const OBJECT_USAGE_MIGRATION: &str = "
+ALTER TABLE objects ADD COLUMN quota_account_id TEXT;
+CREATE TABLE object_usage (
+    owner TEXT NOT NULL REFERENCES credentials(id), account_id TEXT NOT NULL,
+    bytes INTEGER NOT NULL CHECK (bytes>=0), objects INTEGER NOT NULL CHECK (objects>=0),
+    active INTEGER NOT NULL CHECK (active>=0), PRIMARY KEY(owner, account_id)
+) WITHOUT ROWID;
+CREATE INDEX object_usage_credential_totals ON object_usage(owner) WHERE account_id='';
+INSERT INTO object_usage(owner,account_id,bytes,objects,active)
+    SELECT owner,'',SUM(bytes),COUNT(*),COUNT(CASE WHEN deleted IS NULL THEN 1 END)
+    FROM objects WHERE removed=0 GROUP BY owner;
+CREATE TRIGGER object_usage_add AFTER INSERT ON objects WHEN NEW.removed=0
+BEGIN
+    INSERT INTO object_usage(owner,account_id,bytes,objects,active)
+    SELECT NEW.owner,account_id,NEW.bytes,1,NEW.deleted IS NULL
+    FROM (SELECT '' AS account_id UNION ALL SELECT NEW.quota_account_id)
+    WHERE account_id IS NOT NULL
+    ON CONFLICT(owner,account_id) DO UPDATE SET
+        bytes=bytes+excluded.bytes,objects=objects+excluded.objects,active=active+excluded.active;
+END;
+CREATE TRIGGER object_usage_release AFTER UPDATE OF removed,deleted ON objects
+WHEN (OLD.removed=0 AND NEW.removed=1) OR (OLD.deleted IS NULL AND NEW.deleted IS NOT NULL)
+BEGIN
+    UPDATE object_usage SET
+        bytes=bytes-CASE WHEN OLD.removed=0 AND NEW.removed=1 THEN OLD.bytes ELSE 0 END,
+        objects=objects-(OLD.removed=0 AND NEW.removed=1),
+        active=active-(OLD.deleted IS NULL AND NEW.deleted IS NOT NULL)
+    WHERE owner=NEW.owner AND account_id IN ('',NEW.quota_account_id);
+END;
+";
+
 #[derive(Clone)]
 pub struct Db {
     inner: Arc<Mutex<Connection>>,
@@ -102,6 +137,7 @@ pub enum Reject {
     CredentialLimit,
     Busy,
     Quota,
+    AccountQuota,
     Conflict,
     Missing,
     NameTaken,
@@ -178,12 +214,13 @@ pub enum RemovalKind {
 
 impl Db {
     pub fn open(path: PathBuf) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(3))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        migrate_object_usage(&mut conn)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
             waiting: Arc::new(Semaphore::new(12)),
@@ -292,6 +329,11 @@ impl Db {
         self.call(move |conn| usage(conn, &owner)).await
     }
 
+    pub async fn account_usage(&self, owner: String, account_id: String) -> Result<u64> {
+        self.call(move |conn| object_usage(conn, &owner, &account_id).map(|(bytes, _)| bytes))
+            .await
+    }
+
     pub async fn queue_activity(&self, window_start: i64) -> Result<QueueActivity> {
         self.call(move |conn| read_queue_activity(conn, window_start))
             .await
@@ -302,8 +344,8 @@ impl Db {
             let (permanent_bytes, permanent_images, temporary_bytes, completed, timed, elapsed, queued, running): (i64,i64,i64,i64,i64,i64,i64,i64) =
                 conn.query_row(
                     "SELECT
-                        (SELECT COALESCE(SUM(bytes),0) FROM objects WHERE removed=0),
-                        (SELECT COUNT(*) FROM objects WHERE deleted IS NULL),
+                        (SELECT COALESCE(SUM(bytes),0) FROM object_usage WHERE account_id=''),
+                        (SELECT COALESCE(SUM(active),0) FROM object_usage WHERE account_id=''),
                         (SELECT COALESCE(SUM(result_bytes),0) FROM jobs WHERE result_path IS NOT NULL),
                         completed,timed,elapsed_us,
                         (SELECT COUNT(*) FROM jobs WHERE status='queued'),
@@ -350,6 +392,9 @@ impl Db {
             let reserve = job.options.compression.max_bytes.unwrap_or(config.max_output);
             let permanent = matches!(job.options.destination, Destination::Object { .. });
             if permanent {
+                if let Destination::Object { quota_account_id: Some(account_id), .. } = &job.options.destination {
+                    ensure!(account_has_room(&tx, &job.owner, account_id, 1)?, Reject::AccountQuota);
+                }
                 object_room(&tx, &config, &job.owner, &used, reserve)?;
             } else {
                 let global: i64 = tx.query_row(
@@ -451,6 +496,13 @@ impl Db {
                         Finalized::Published
                     }
                     Outcome::Permanent(object, elapsed) => {
+                        if let Some(account_id) = &object.quota_account_id
+                            && !account_has_room(&tx, &object.owner, account_id, object.blob.bytes)?
+                        {
+                            tx.execute("UPDATE jobs SET status='failed',finished=?1,error='account_storage_quota_exceeded' WHERE id=?2", params![stamp, id])?;
+                            tx.commit()?;
+                            return Ok(Finalized::Terminal);
+                        }
                         insert_object(&tx, &object)?;
                         tx.execute("UPDATE jobs SET status='succeeded',finished=?1,object_id=?2 WHERE id=?3", params![stamp, object.id, id])?;
                         tx.execute("UPDATE conversion_totals SET completed=completed+1,timed=timed+1,elapsed_us=elapsed_us+?1 WHERE id=1", [elapsed])?;
@@ -618,6 +670,35 @@ impl Db {
     }
 }
 
+fn migrate_object_usage(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let migrated: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('objects') WHERE name='quota_account_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !migrated {
+        tx.execute_batch(OBJECT_USAGE_MIGRATION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn object_usage(conn: &Connection, owner: &str, account_id: &str) -> Result<(u64, usize)> {
+    let row = conn
+        .prepare_cached("SELECT bytes,objects FROM object_usage WHERE owner=?1 AND account_id=?2")?
+        .query_row(params![owner, account_id], |row| {
+            Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as usize))
+        })
+        .optional()?;
+    Ok(row.unwrap_or_default())
+}
+
+fn account_has_room(conn: &Connection, owner: &str, account_id: &str, bytes: u64) -> Result<bool> {
+    let (used, _) = object_usage(conn, owner, account_id)?;
+    Ok(used.saturating_add(bytes) <= ACCOUNT_OBJECT_BYTES)
+}
+
 fn object_room(
     conn: &Connection,
     config: &Config,
@@ -645,19 +726,15 @@ fn object_room(
 }
 
 fn usage(conn: &Connection, owner: &str) -> Result<Usage> {
-    let (object_bytes, object_count) = conn.query_row(
-        "SELECT COALESCE(SUM(bytes),0),COUNT(*) FROM objects WHERE owner=?1 AND removed=0",
-        [owner],
-        |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as usize)),
-    )?;
+    let (object_bytes, object_count) = object_usage(conn, owner, "")?;
     let sql = format!(
         "SELECT
         COALESCE(SUM(CASE WHEN permanent=1 AND status IN {LIVE} THEN reserve END),0),
-        COALESCE(SUM(result_bytes),0),
+        (SELECT COALESCE(SUM(result_bytes),0) FROM jobs WHERE owner=?1 AND result_path IS NOT NULL),
         COALESCE(SUM(CASE WHEN permanent=0 AND status IN {LIVE} THEN reserve END),0),
         COUNT(CASE WHEN status='queued' THEN 1 END),
         COUNT(CASE WHEN status IN ('running','cancel_requested') THEN 1 END)
-        FROM jobs WHERE owner=?1"
+        FROM jobs WHERE owner=?1 AND status IN {LIVE}"
     );
     Ok(conn.query_row(&sql, [owner], |r| {
         Ok(Usage {
@@ -710,9 +787,9 @@ fn remember(
 }
 
 fn insert_object(tx: &Transaction<'_>, item: &Object) -> Result<()> {
-    tx.execute("INSERT INTO objects(id,owner,blob,path,bytes,visibility,display_name,created) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+    tx.execute("INSERT INTO objects(id,owner,blob,path,bytes,visibility,display_name,created,quota_account_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![item.id, item.owner, serde_json::to_string(&item.blob)?, item.blob.relative, item.blob.bytes as i64,
-            item.visibility == Visibility::Public, item.display_name, item.created])?;
+            item.visibility == Visibility::Public, item.display_name, item.created, item.quota_account_id])?;
     Ok(())
 }
 
@@ -772,6 +849,7 @@ fn read_object(r: &Row<'_>) -> rusqlite::Result<Object> {
         display_name: r.get(4)?,
         created: r.get(5)?,
         deleted: r.get(6)?,
+        quota_account_id: r.get(7)?,
     })
 }
 
@@ -803,6 +881,122 @@ fn read_queue_activity(conn: &Connection, window_start: i64) -> Result<QueueActi
         queued: queued as u64,
         running: running as u64,
     })
+}
+
+#[cfg(test)]
+mod object_usage_tests {
+    use super::*;
+    use crate::model::{Format, Image};
+
+    #[test]
+    fn migrates_legacy_totals_once_and_releases_space_on_reclaim() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO credentials VALUES('project','project','hash');
+             INSERT INTO objects(id,owner,blob,path,bytes,visibility,created,deleted,removed) VALUES
+               ('live','project','{}','live',100,1,0,NULL,0),
+               ('deleted','project','{}','deleted',200,1,0,1,0),
+               ('reclaimed','project','{}','reclaimed',300,1,0,1,1);",
+        )?;
+        migrate_object_usage(&mut db)?;
+        migrate_object_usage(&mut db)?;
+        assert_eq!(object_usage(&db, "project", "")?, (300, 2));
+        assert_eq!(object_usage(&db, "project", "account")?, (0, 0));
+        db.execute_batch(
+            "INSERT INTO objects(id,owner,blob,path,bytes,visibility,created,quota_account_id)
+               VALUES('new','project','{}','new',400,1,0,'account');
+             UPDATE objects SET deleted=1 WHERE id='new';
+             UPDATE objects SET deleted=COALESCE(deleted,2) WHERE id='new';",
+        )?;
+        assert_eq!(object_usage(&db, "project", "account")?, (400, 1));
+        db.execute_batch(
+            "UPDATE objects SET removed=1 WHERE id IN ('deleted','new');
+             UPDATE objects SET removed=1 WHERE id='new';
+             DELETE FROM objects WHERE removed=1;",
+        )?;
+        assert_eq!(object_usage(&db, "project", "account")?, (0, 0));
+        assert_eq!(object_usage(&db, "project", "")?, (100, 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_one_concurrent_publication_can_fill_the_account() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        migrate_object_usage(&mut conn)?;
+        conn.execute_batch("INSERT INTO credentials VALUES('project','project','hash');")?;
+        conn.execute(
+            "INSERT INTO objects(id,owner,blob,path,bytes,visibility,created,quota_account_id)
+             VALUES('existing','project','{}','existing',?1,1,0,'account')",
+            [ACCOUNT_OBJECT_BYTES as i64 - 75],
+        )?;
+        let blob = Blob {
+            relative: String::new(),
+            bytes: 75,
+            digest: String::new(),
+            image: Image {
+                format: Format::Webp,
+                width: 1,
+                height: 1,
+                bands: 3,
+                bytes_per_sample: 1,
+            },
+        };
+        for id in ["one", "two"] {
+            conn.execute(
+                "INSERT INTO jobs(id,owner,source,source_path,options,status,heavy,queued,deadline,reserve,permanent,attempt)
+                 VALUES(?1,'project',?2,?1,?3,'running',0,0,0,100,1,1)",
+                params![id, serde_json::to_string(&blob)?, r#"{"format":"webp"}"#],
+            )?;
+        }
+        let db = Db {
+            inner: Arc::new(Mutex::new(conn)),
+            waiting: Arc::new(Semaphore::new(2)),
+        };
+        let publication = |id: &str| {
+            let mut blob = blob.clone();
+            blob.relative = id.into();
+            Outcome::Permanent(
+                Object {
+                    id: id.into(),
+                    owner: "project".into(),
+                    blob,
+                    visibility: Visibility::Public,
+                    display_name: None,
+                    created: 0,
+                    deleted: None,
+                    quota_account_id: Some("account".into()),
+                },
+                1,
+            )
+        };
+        let (one, two) = tokio::join!(
+            db.finish("one".into(), 1, publication("one")),
+            db.finish("two".into(), 1, publication("two"))
+        );
+        assert!(matches!(
+            (one?, two?),
+            (Finalized::Published, Finalized::Terminal)
+                | (Finalized::Terminal, Finalized::Published)
+        ));
+        assert_eq!(
+            db.account_usage("project".into(), "account".into()).await?,
+            ACCOUNT_OBJECT_BYTES
+        );
+        assert_eq!(db.account_usage("project".into(), "other".into()).await?, 0);
+        let mut failed = 0;
+        for id in ["one", "two"] {
+            let job = db.job(id.into()).await?.unwrap();
+            if job.status == "failed" {
+                assert_eq!(job.error.as_deref(), Some("account_storage_quota_exceeded"));
+                assert!(job.object_id.is_none());
+                failed += 1;
+            }
+        }
+        assert_eq!(failed, 1);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
