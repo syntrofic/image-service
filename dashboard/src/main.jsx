@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { Activity, Clock3, Database, Images, ListOrdered } from "lucide-react";
 import { Card } from "@astryxdesign/core/Card";
 import { Heading } from "@astryxdesign/core/Heading";
-import { Stack } from "@astryxdesign/core/Stack";
+import { Icon } from "@astryxdesign/core/Icon";
 import { Text } from "@astryxdesign/core/Text";
 import { Theme } from "@astryxdesign/core/theme";
 import { neutralTheme } from "@astryxdesign/theme-neutral/built";
@@ -11,23 +12,18 @@ import "./style.css";
 const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 
 function bytes(value) {
-  if (value == null) return "—";
+  if (value == null) return [null, "B"];
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let unit = 0;
   while (value >= 1024 && unit < units.length - 1) {
     value /= 1024;
     unit += 1;
   }
-  return `${number.format(value)} ${units[unit]}`;
+  return [value, units[unit]];
 }
 
 function duration(value) {
-  if (value == null) return "—";
-  return value >= 1000 ? `${number.format(value / 1000)} s` : `${number.format(value)} ms`;
-}
-
-function count(value) {
-  return value == null ? "—" : `${number.format(value)} 张`;
+  return value >= 1000 ? [value / 1000, "s"] : [value, "ms"];
 }
 
 function usePolling(endpoint, interval) {
@@ -64,24 +60,36 @@ function usePolling(endpoint, interval) {
   return value;
 }
 
-function Metric({ label, value }) {
+function Metric({ label, icon, parts: [value, unit] }) {
   return (
-    <Card padding={5}>
-      <Stack gap={2}>
-        <Heading level={2} weight="medium">{label}</Heading>
-        <Text as="p" size="3xl" weight="semibold" hasTabularNumbers>{value}</Text>
-      </Stack>
-    </Card>
+    <div className="metric">
+      <div className="metric-heading">
+        <Heading level={2} weight="medium" className="metric-label">{label}</Heading>
+        <span className="metric-icon" aria-hidden="true">
+          <Icon icon={icon} size="md" />
+        </span>
+      </div>
+      <Text as="p" display="block" className="metric-value" weight="semibold" hasTabularNumbers>
+        {value == null ? "—" : number.format(value)}
+        {value != null && <Text className="metric-unit" color="secondary"> {unit}</Text>}
+      </Text>
+    </div>
   );
 }
 
 function Summary() {
   const stats = usePolling("/stats.json", 60_000);
   return (
-    <div className="metric-grid summary">
-      <Metric label="总存储占用" value={bytes(stats?.stored_bytes)} />
-      <Metric label="累计转换图片" value={count(stats?.completed_conversions)} />
-      <Metric label="平均转换时长" value={duration(stats?.average_conversion_ms)} />
+    <div className="summary">
+      <Card padding={0} className="metric-card">
+        <Metric label="总存储占用" icon={Database} parts={bytes(stats?.stored_bytes)} />
+      </Card>
+      <Card padding={0} className="metric-card">
+        <Metric label="累计转换图片" icon={Images} parts={[stats?.completed_conversions, "张"]} />
+      </Card>
+      <Card padding={0} className="metric-card">
+        <Metric label="平均转换时长" icon={Clock3} parts={duration(stats?.average_conversion_ms)} />
+      </Card>
     </div>
   );
 }
@@ -89,32 +97,37 @@ function Summary() {
 function Queue() {
   const activity = usePolling("/activity.json", 1000);
   return (
-    <div className="metric-grid queue">
-      <Metric label="正在处理" value={count(activity?.running)} />
-      <Metric label="排队中" value={count(activity?.queued)} />
-    </div>
+    <Card padding={0} className="metric-card queue">
+      <Metric label="正在处理" icon={Activity} parts={[activity?.running, "张"]} />
+      <Metric label="排队中" icon={ListOrdered} parts={[activity?.queued, "张"]} />
+    </Card>
   );
 }
 
 function Dashboard() {
   return (
-    <main className="dashboard">
-      <Stack gap={6}>
-        <Stack gap={2}>
-          <Heading level={1} type="display-2">图片服务状态</Heading>
-          <Text as="p" size="lg">这是 syntrofic 的统一图片处理与存储模块的状态界面。该模块用于syntrofic 所有项目的图片处理与存储</Text>
-        </Stack>
-        <Stack gap={3}>
-          <Summary />
-          <Queue />
-        </Stack>
-      </Stack>
+    <main className="status-page">
+      <div className="dashboard">
+        <header className="hero">
+          <div className="hero-copy">
+            <Heading level={1} type="display-1" weight="bold" className="hero-title">图片服务状态</Heading>
+            <Text as="p" display="block" className="hero-description">这是 syntrofic 的统一图片处理与存储模块的状态界面。该模块用于syntrofic 所有项目的图片处理与存储</Text>
+          </div>
+          <div className="hero-art" aria-hidden="true">
+            <div className="hero-image">
+              <Icon icon={Images} size="lg" />
+            </div>
+          </div>
+        </header>
+        <Summary />
+        <Queue />
+      </div>
     </main>
   );
 }
 
 createRoot(document.getElementById("root")).render(
-  <Theme theme={neutralTheme}>
+  <Theme theme={neutralTheme} mode="dark">
     <Dashboard />
   </Theme>,
 );
