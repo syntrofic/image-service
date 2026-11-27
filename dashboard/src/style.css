@@ -3,225 +3,125 @@
 @import "@astryxdesign/core/astryx.css";
 @import "@astryxdesign/theme-neutral/theme.css";
 
-body {
-  margin: 0;
-  background: #0d0f17;
+:root {
+  --ink: #161714;
+  --muted: #555b62;
+  --line: #e6e1d7;
+  --blue: #2455f5;
 }
 
-.status-page {
-  min-height: 100svh;
-  background: radial-gradient(ellipse at 50% 0%, #17182a 0%, transparent 38rem), #0d0f17;
+body {
+  margin: 0;
+  background: #fff;
 }
 
 .dashboard {
-  display: grid;
-  width: min(100% - 4rem, 66rem);
+  width: min(100% - 4rem, 72rem);
   margin-inline: auto;
-  padding-block: clamp(2rem, 7vw, 5.5rem);
-  gap: 1.125rem;
+  padding-block: clamp(2.7rem, 6vw, 5rem) 3.5rem;
 }
 
-.hero {
-  position: relative;
-  isolation: isolate;
-  display: grid;
-  align-items: center;
-  min-height: 17.5rem;
-  padding: clamp(1.5rem, 4.4vw, 3.5rem);
-  overflow: hidden;
-  border: 1px solid #33344e;
-  border-radius: 1.5rem;
-  background:
-    radial-gradient(ellipse at 81% 55%, #2e2c56, transparent 59%),
-    linear-gradient(120deg, #1a1c30, #18192c 58%, #202039);
-  box-shadow: 0 1.25rem 3rem #05071151, inset 0 1px #ffffff0a;
+.intro {
+  margin-block-end: 2rem;
 }
 
-.hero-copy {
-  position: relative;
-  z-index: 1;
-  max-width: min(66%, 33rem);
+.intro .page-title {
+  color: var(--blue);
+  font-size: clamp(2.5rem, 7vw, 5.1rem);
+  font-weight: 790;
+  line-height: 1.12;
+  letter-spacing: -0.075em;
 }
 
-.hero .hero-title {
-  font-size: clamp(2rem, 4.7vw, 3.375rem);
-  line-height: 1.15;
-  letter-spacing: -0.04em;
-}
-
-.hero .hero-description {
-  margin-block: 1.125rem 0;
-  color: #c1c4d9;
-  font-size: 1rem;
-  line-height: 1.8;
+.intro .description {
+  max-width: 47rem;
+  margin-block-start: 1rem;
+  color: var(--ink);
+  font-size: clamp(1rem, 2vw, 1.25rem);
+  line-height: 1.6;
   text-wrap: pretty;
-}
-
-.hero-art {
-  position: absolute;
-  inset: 0 0 0 54%;
-  pointer-events: none;
-}
-
-.hero-art::before,
-.hero-art::after {
-  position: absolute;
-  content: "";
-}
-
-.hero-art::before {
-  inset: 0;
-  background: radial-gradient(circle, #adaaff7a 1px, transparent 1.4px) center / 1rem 1rem;
-  mask-image: radial-gradient(ellipse at 55% 52%, #000, transparent 70%);
-}
-
-.hero-art::after {
-  inset: 50% auto auto 55%;
-  width: 22rem;
-  aspect-ratio: 1;
-  translate: -50% -50%;
-  border-radius: 50%;
-  background: repeating-radial-gradient(circle, transparent 0 2.85rem, #a69dff27 2.85rem 2.91rem);
-  mask-image: radial-gradient(#000 30%, transparent 69%);
-}
-
-.hero-image {
-  position: absolute;
-  z-index: 1;
-  inset: 50% auto auto 55%;
-  translate: -50% -50%;
-  rotate: -12deg;
-  display: grid;
-  place-items: center;
-  width: clamp(6rem, 12vw, 9.5rem);
-  aspect-ratio: 1.36;
-  border: 1px solid #9c94eea3;
-  border-radius: 1.25rem;
-  background: linear-gradient(145deg, #4c467f, #23243b 86%);
-  color: #e0dcff;
-  box-shadow: 1.1rem 1.15rem 0 -1px #353350, 1.1rem 1.15rem 0 #746bad96,
-    2.1rem 2.2rem 0 -1px #2b2947, 2.1rem 2.2rem 0 #5e568d8c, 0 1rem 2.5rem #08091678,
-    inset 0 1px #ffffff25;
-}
-
-.hero-image > svg {
-  transform: scale(2.2);
-  stroke-width: 1.2;
 }
 
 .summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1.125rem;
+  gap: 1rem;
 }
 
-.dashboard .metric-card {
+.dashboard .metric,
+.dashboard .queue {
   min-width: 0;
-  border: 1px solid #2b2d3e;
-  border-radius: 1.125rem;
-  background: #171925;
-  box-shadow: 0 0.5rem 1.5rem #07081025, inset 0 1px #ffffff06;
+  border: 1px solid var(--line);
+  border-radius: 1.45rem;
 }
 
-.metric {
-  display: grid;
-  align-content: space-between;
-  min-width: 0;
-  min-height: 9.625rem;
-  padding: 1.375rem 1.5rem;
-  gap: 1.25rem;
-}
-
-.metric-heading {
+.dashboard .metric {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   justify-content: space-between;
-  gap: 0.5rem;
+  gap: 0.55rem;
+  min-height: 10.7rem;
+  padding: clamp(1.15rem, 3vw, 1.65rem);
+  background: #fff;
+  box-shadow: 0 8px 24px #382b1710;
 }
 
-.metric .metric-label {
-  color: #c6c9db;
-  font-size: 0.9375rem;
-  line-height: 1.45;
+.dashboard .metric-label {
+  color: var(--ink);
+  font-size: 1rem;
+  font-weight: 650;
+  line-height: 1.4;
 }
 
-.metric-icon {
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 2.25rem;
-  aspect-ratio: 1;
-  border: 1px solid #8376c54d;
-  border-radius: 0.625rem;
-  background: #9b87ef16;
-  color: #c2b4ff;
-}
-
-.metric .metric-value {
-  color: #f5f5fb;
-  font-size: clamp(2rem, 3.5vw, 2.875rem);
-  line-height: 1;
-  letter-spacing: -0.045em;
+.dashboard .figure {
+  color: var(--ink);
+  font-size: clamp(2.55rem, 4.65vw, 4rem);
+  font-weight: 690;
+  line-height: 1.05;
+  letter-spacing: -0.07em;
   overflow-wrap: anywhere;
 }
 
-.metric .metric-unit {
-  margin-inline-start: 0.45em;
-  color: #a9aec5;
-  font-size: 1rem;
+.dashboard .storage .figure {
+  color: var(--blue);
+}
+
+.figure .figure-unit {
+  margin-inline-start: 0.2rem;
+  color: var(--muted);
+  font-size: clamp(1rem, 2vw, 1.25rem);
+  font-weight: 550;
   letter-spacing: 0;
+  white-space: nowrap;
 }
 
 .dashboard .queue {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  background: linear-gradient(108deg, #152324, #161b26 72%);
-  border-color: #2a393f;
+  margin-block-start: 1rem;
+  background: #fcfaf6;
 }
 
-.queue .metric + .metric {
-  border-inline-start: 1px solid #2a393f;
+.queue .queue-metric {
+  min-width: 0;
+  padding: clamp(1rem, 3vw, 1.65rem);
 }
 
-.queue .metric-icon {
-  border-color: #6dbdac48;
-  background: #66d9bb15;
-  color: #9ae7d3;
+.queue .queue-metric + .queue-metric {
+  border-inline-start: 1px solid var(--line);
 }
 
-@media (max-width: 54rem) {
-  .hero-copy {
-    max-width: 67%;
-  }
-
-  .hero-art {
-    inset-inline-start: 58%;
-  }
+.queue .figure {
+  font-size: clamp(1.8rem, 3vw, 2.5rem);
 }
 
-@media (max-width: 39rem) {
+@media (max-width: 40rem) {
   .dashboard {
     width: calc(100% - 2rem);
-    padding-block: 1.25rem 2rem;
-    gap: 0.75rem;
   }
 
-  .hero {
-    min-height: 11.5rem;
-    border-radius: 1.125rem;
-    background: linear-gradient(118deg, #1a1c30, #23213b);
-  }
-
-  .hero-copy {
-    max-width: 100%;
-  }
-
-  .hero .hero-description {
-    margin-block-start: 0.75rem;
-  }
-
-  .hero-art {
-    display: none;
+  .intro {
+    margin-block-end: 1.4rem;
   }
 
   .summary {
@@ -229,13 +129,11 @@ body {
     gap: 0.75rem;
   }
 
-  .metric {
+  .dashboard .metric {
     min-height: 7rem;
-    gap: 0.75rem;
-    padding: 1rem;
   }
 
-  .metric-icon {
-    width: 2rem;
+  .dashboard .queue {
+    margin-block-start: 0.75rem;
   }
 }
