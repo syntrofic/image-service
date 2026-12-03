@@ -90,8 +90,10 @@ def main():
     args = parser.parse_args()
 
     database = sqlite3.connect(f"file:{args.data / 'metadata.sqlite'}?mode=ro", uri=True)
+    columns = {row[1] for row in database.execute("PRAGMA table_info(objects)")}
+    account = "quota_account_id" if "quota_account_id" in columns else "NULL"
     rows = database.execute(
-        "SELECT id, owner, blob, visibility, display_name, created FROM objects "
+        f"SELECT id, owner, blob, visibility, display_name, created, {account} FROM objects "
         "WHERE deleted IS NULL AND removed=0 ORDER BY created, id"
     ).fetchall()
     bucket = None if args.dry_run else Bucket(
@@ -100,8 +102,8 @@ def main():
     with args.manifest.open("w", newline="") as handle:
         manifest = csv.writer(handle)
         manifest.writerow(["object_id", "credential_id", "visibility", "display_name", "created",
-                           "bucket", "key", "bytes", "sha256"])
-        for object_id, owner, blob, public, display_name, created in rows:
+                           "bucket", "key", "bytes", "sha256", "quota_account_id"])
+        for object_id, owner, blob, public, display_name, created, account in rows:
             blob = json.loads(blob)
             fmt = blob["image"]["format"]
             extension = Path(blob["relative"]).suffix.lstrip(".")
@@ -117,7 +119,7 @@ def main():
                     sys.exit(f"{object_id}: the store returned an unexpected ETag")
                 copied += 1
             manifest.writerow([object_id, owner, "public" if public else "private", display_name or "",
-                               created, target, key, len(body), digest])
+                               created, target, key, len(body), digest, account or ""])
     print(f"{len(rows)} live objects, {copied} copied, manifest at {args.manifest}")
 
 
