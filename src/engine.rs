@@ -198,7 +198,7 @@ impl Engine {
             u32::MAX
         };
         let block_limit = job.options.compression.max_32px_blocks;
-        let source = &job.source.image;
+        let source = &job.input().image;
         let longest = source.width.max(source.height);
         let bound = block_limit.map_or(longest.min(format_limit), |blocks| {
             longest_edge_for_blocks(source.width, source.height, format_limit, blocks)
@@ -262,7 +262,7 @@ impl Engine {
         scale: Option<u32>,
     ) -> Result<bool, Failure> {
         let format = job.options.format;
-        let source = &job.source.relative;
+        let source = &job.input().relative;
         let cap = target.unwrap_or(self.config.max_output);
         let mut encodes = Vec::new();
         if let Some(first) = job.options.compression.first_quality {

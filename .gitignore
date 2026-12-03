@@ -3,7 +3,6 @@
 .env
 
 __pycache__/
-/data-fastapi/
 /.venv/
 /dashboard/node_modules/
 /dashboard/dist/

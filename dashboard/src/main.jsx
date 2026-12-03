@@ -81,7 +81,7 @@ function Summary() {
   return (
     <div className="metric-grid summary">
       <Card padding={0} className="metric storage">
-        <Metric label="总存储占用" value={bytes(stats?.stored_bytes)} />
+        <Metric label="临时结果缓存" value={bytes(stats?.stored_bytes)} />
       </Card>
       <Card padding={0} className="metric">
         <Metric label="累计转换图片" value={count(stats?.completed_conversions)} />
@@ -112,7 +112,7 @@ function Dashboard() {
     <main className="dashboard">
       <header className="intro">
         <Heading level={1} className="page-title">图片服务状态</Heading>
-        <Text as="p" display="block" className="description">这是 syntrofic 的统一图片处理与存储模块的状态界面。该模块用于syntrofic 所有项目的图片处理与存储</Text>
+        <Text as="p" display="block" className="description">这是 Syntrofic 统一图片处理模块的状态界面。原图存放在 S3 兼容存储中，本模块只负责取回、转换和短期缓存结果。</Text>
       </header>
       <Summary />
       <Queue />

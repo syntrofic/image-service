@@ -1,5 +1,7 @@
 # 图片服务对比实验
 
+> **历史记录。** 以下结果测于 2026-11-27，当时服务仍内置长期对象存储和公开读图（`/v1/objects`、`/i/...`），并有 FastAPI 对照实现。存储拆分到 [s3lite](https://github.com/syntrofic/s3lite) 后，这些接口、`compare.py`、`run_contabo.sh` 与 `fastapi/` 已删除，需要时可从 git 历史取回。对象元数据和公开读图的数字不再适用于本服务；转换部分的口径仍可参考。`summarize.py` 与 `results/` 保留原样。
+
 Rust 和 FastAPI 使用同一台 Linux 主机、同一份 libvips 8.18.7、SQLite 3.53.2 和两张固定样本。每轮创建独立的服务端数据目录。Rust 为 release 构建。FastAPI 使用 Python 3.11、单 Uvicorn 进程、uvloop 与 httptools。两者的编码并行度均为 2，高成本任务最多独占 1 个槽位，每个 libvips 子进程使用 1 个线程。
 
 ## 测量口径

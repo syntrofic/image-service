@@ -1,7 +1,9 @@
 mod api;
 mod db;
 mod engine;
+mod fetch;
 mod model;
+mod s3;
 mod worker;
 
 use anyhow::{Context, Result, ensure};
@@ -12,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
-    let mut config = model::Config::load()?;
+    let config = model::Config::load()?;
     fs2::available_space(&config.data).context("Read free space on the data volume")?;
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -30,7 +32,7 @@ async fn main() -> Result<()> {
     );
     let db = db::Db::open(
         config.data.join("metadata.sqlite"),
-        std::mem::take(&mut config.account_object_bytes_overrides),
+        std::env::var("IMAGE_DROP_LEGACY_OBJECTS").is_ok_and(|value| value == "1"),
     )?;
     db.recover().await?;
     let shutdown = CancellationToken::new();
@@ -38,6 +40,7 @@ async fn main() -> Result<()> {
     let device = tokio::net::TcpListener::bind(state.config.listen).await?;
     let scheduler = tokio::spawn(worker::run(Arc::clone(&state)));
     let cleanup = tokio::spawn(worker::cleanup(Arc::clone(&state)));
+    let fetcher = tokio::spawn(fetch::run(Arc::clone(&state)));
     tracing::info!(address = %device.local_addr()?, "Image service ready");
     let signal = shutdown.clone();
     tokio::spawn(async move {
@@ -67,7 +70,7 @@ async fn main() -> Result<()> {
         }
     };
     shutdown.cancel();
-    let _ = tokio::join!(scheduler, cleanup);
+    let _ = tokio::join!(scheduler, cleanup, fetcher);
     result?;
     Ok(())
 }
