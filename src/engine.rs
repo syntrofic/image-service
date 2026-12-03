@@ -60,7 +60,7 @@ impl Engine {
             .await?;
         engine.native_webp_target = String::from_utf8_lossy(&help.stdout).contains("--target-size");
         let scratch = format!("scratch/{}", id());
-        let source = format!("{scratch}/codec-check.png");
+        let source = format!("{scratch}/codec-sample.png");
         tokio::fs::create_dir(config.data.join(&scratch)).await?;
         let test = async {
             let png = engine
