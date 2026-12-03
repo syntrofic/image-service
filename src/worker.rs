@@ -2,7 +2,7 @@ use crate::{
     api::App,
     db::{Finalized, Outcome},
     engine::{Failure, Staged, persist},
-    model::{Config, Destination, Job, Object, id, now, object_relative},
+    model::{Config, Job, id, now},
 };
 use futures_util::FutureExt;
 use std::{
@@ -43,7 +43,7 @@ impl Lane {
     ) -> Option<&'a Job> {
         let mut seen = HashSet::new();
         let first: Vec<_> = queued
-            .filter(|job| job.source.image.estimated_memory() <= allowance)
+            .filter(|job| job.input().image.estimated_memory() <= allowance)
             .filter(|job| seen.insert(job.owner.as_str()))
             .collect();
         self.score.retain(|owner, _| seen.contains(owner.as_str()));
@@ -55,7 +55,7 @@ impl Lane {
             .min_by_key(|job| (self.score[&job.owner], job.queued, &job.id))
             .copied();
         if let Some(job) = best {
-            let cost = 1 + job.source.image.pixels() / 8_000_000 + u64::from(job.heavy) * 2;
+            let cost = 1 + job.input().image.pixels() / 8_000_000 + u64::from(job.heavy) * 2;
             *self
                 .score
                 .get_mut(&job.owner)
@@ -104,7 +104,7 @@ impl Fair {
             .min_by_key(|job| (job.queued, &job.id));
         if let Some(job) = aging {
             // Drain capacity for old jobs that would otherwise keep losing to small work.
-            return (job.source.image.estimated_memory() <= allowance).then_some(job);
+            return (job.input().image.estimated_memory() <= allowance).then_some(job);
         }
         if heavy < config.heavy_workers {
             let reserve = if config.workers > 1 {
@@ -186,7 +186,7 @@ pub async fn run(state: Arc<App>) {
                 Running {
                     owner: job.owner.clone(),
                     heavy: job.heavy,
-                    memory: job.source.image.estimated_memory(),
+                    memory: job.input().image.estimated_memory(),
                 },
             );
             let app = Arc::clone(&state);
@@ -206,6 +206,7 @@ pub async fn run(state: Arc<App>) {
                         .finish(
                             job.id.clone(),
                             job.attempt,
+                            app.config.result_ttl,
                             Outcome::Failed("worker_interrupted"),
                         )
                         .await;
@@ -266,36 +267,12 @@ async fn execute(state: &App, job: &Job) {
     let outcome = match result {
         Ok(mut blob) => {
             let elapsed_us = start.elapsed().as_micros().min(i64::MAX as u128) as i64;
-            let result_id = id();
-            let next = match job.options.destination {
-                Destination::Temporary => {
-                    format!("results/{result_id}.{}", blob.image.format.extension())
-                }
-                Destination::Object { .. } => object_relative(&result_id, blob.image.format),
-            };
+            let next = format!("results/{}.{}", id(), blob.image.format.extension());
             match persist(&state.config.data, &relative, &next).await {
                 Ok(()) => {
                     blob.relative = next.clone();
                     published = Some(next);
-                    match job.options.destination {
-                        Destination::Temporary => Outcome::Temporary(blob, elapsed_us),
-                        Destination::Object {
-                            visibility,
-                            ref quota_account_id,
-                        } => Outcome::Permanent(
-                            Object {
-                                id: result_id,
-                                owner: job.owner.clone(),
-                                blob,
-                                visibility,
-                                display_name: None,
-                                created: now(),
-                                deleted: None,
-                                quota_account_id: quota_account_id.clone(),
-                            },
-                            elapsed_us,
-                        ),
-                    }
+                    Outcome::Temporary(blob, elapsed_us)
                 }
                 Err(problem) => {
                     tracing::error!(job_id = %job.id, error = %problem, "Could not persist result");
@@ -305,7 +282,15 @@ async fn execute(state: &App, job: &Job) {
         }
         Err(failure) => Outcome::Failed(failure.0),
     };
-    let outcome = state.db.finish(job.id.clone(), job.attempt, outcome).await;
+    let outcome = state
+        .db
+        .finish(
+            job.id.clone(),
+            job.attempt,
+            state.config.result_ttl,
+            outcome,
+        )
+        .await;
     match outcome {
         Ok(Finalized::Published) => {
             tracing::info!(job_id = %job.id, seconds = start.elapsed().as_secs_f64(), "Image processed")
@@ -323,6 +308,7 @@ async fn execute(state: &App, job: &Job) {
                 .finish(
                     job.id.clone(),
                     job.attempt,
+                    state.config.result_ttl,
                     Outcome::Failed("storage_unavailable"),
                 )
                 .await;
@@ -370,7 +356,7 @@ async fn sweep(state: &App) -> anyhow::Result<()> {
     let data = state.config.data.clone();
     let cutoff = SystemTime::now() - Duration::from_secs(60 * 60);
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        for directory in ["uploads", "objects", "results", "scratch"] {
+        for directory in ["uploads", "results", "scratch"] {
             sweep_dir(&data, &data.join(directory), &protected, cutoff, 2)?;
         }
         Ok(())

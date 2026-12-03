@@ -1,25 +1,24 @@
 use crate::{
-    db::{Db, Idempotency, PublicStats, QueueActivity, Reject},
-    engine::{Engine, Failure, Staged, persist},
+    db::{Db, Idempotency, PublicStats, QueueActivity, Reject, Submitted, upload_relative},
+    engine::{Engine, Failure, Staged},
     model::{
-        Blob, Config, Destination, Format, Job, MAX_INPUT, MIN_PREVIEW_BYTES, MIN_TARGET, Object,
-        ObjectOptions, Options, TOKEN_TTL, Visibility, id, now, object_relative, time, valid_id,
+        Blob, Config, Format, Job, MAX_INPUT, MIN_PREVIEW_BYTES, MIN_TARGET, Options, Origin,
+        SourceRef, TOKEN_TTL, id, now, time, valid_bucket, valid_id, valid_key,
     },
+    s3,
 };
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
-    extract::{
-        DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State, multipart::Field,
-    },
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State, multipart::Field},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use futures_util::StreamExt;
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -29,7 +28,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     io::AsyncWriteExt,
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit, mpsc},
     time::timeout,
 };
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
@@ -43,6 +42,8 @@ pub struct App {
     pub db: Db,
     pub engine: Engine,
     pub wake: Notify,
+    pub fetch_wake: Notify,
+    pub s3: Option<s3::Client>,
     pub completed: tokio::sync::broadcast::Sender<String>,
     waiting: Semaphore,
     pub shutdown: CancellationToken,
@@ -64,7 +65,10 @@ impl App {
         engine: Engine,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Self> {
+        let s3 = config.s3.clone().map(s3::Client::new).transpose()?;
         Ok(Self {
+            s3,
+            fetch_wake: Notify::new(),
             uploads: Limits::new(config.upload_slots, config.per_credential_uploads),
             downloads: Limits::new(config.download_slots, config.per_credential_downloads),
             probes: Semaphore::new(config.probe_workers),
@@ -94,7 +98,10 @@ impl App {
             .config
             .max_output
             .saturating_mul(self.config.workers as u64)
-            .saturating_add(MAX_INPUT.saturating_mul(self.config.upload_slots as u64));
+            .saturating_add(
+                MAX_INPUT
+                    .saturating_mul((self.config.upload_slots + self.config.fetch_workers) as u64),
+            );
         if free <= self.config.disk_headroom.saturating_add(concurrent) {
             return Err(error(503, "storage_unavailable"));
         }
@@ -116,15 +123,8 @@ impl App {
         Ok(permit)
     }
 
-    fn public_url(&self, item: &Object) -> Option<String> {
-        (item.visibility == Visibility::Public && item.deleted.is_none()).then(|| {
-            format!(
-                "{}/i/{}.{}",
-                self.config.asset_base,
-                item.id,
-                item.blob.image.format.extension()
-            )
-        })
+    pub async fn probe_permit(&self) -> std::result::Result<SemaphorePermit<'_>, AcquireError> {
+        self.probes.acquire().await
     }
 }
 
@@ -236,8 +236,6 @@ fn database(value: anyhow::Error) -> ApiError {
     match value.downcast_ref::<Reject>() {
         Some(Reject::CredentialLimit) => error(429, "credential_limit"),
         Some(Reject::Busy) => error(503, "service_busy"),
-        Some(Reject::Quota) => error(409, "storage_quota_exceeded"),
-        Some(Reject::AccountQuota) => error(409, "account_storage_quota_exceeded"),
         Some(Reject::Conflict) => error(409, "idempotency_conflict"),
         Some(Reject::Missing) => error(404, "not_found"),
         Some(Reject::NameTaken) => error(409, "credential_name_taken"),
@@ -268,18 +266,10 @@ pub fn router(state: Arc<App>) -> Router {
         .route("/v1/credentials/me/password", post(rotate))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/usage", get(usage))
-        .route("/v1/usage/accounts/{id}", get(account_usage))
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", get(job_status))
         .route("/v1/jobs/{id}/cancel", post(cancel))
         .route("/v1/jobs/{id}/result", get(result))
-        .route("/v1/objects", get(list).post(upload_object))
-        .route(
-            "/v1/objects/{id}",
-            get(object_metadata).patch(patch).delete(delete),
-        )
-        .route("/v1/objects/{id}/content", get(object_content))
-        .route("/i/{filename}", get(public_asset))
         .layer(DefaultBodyLimit::max(MAX_INPUT as usize + 2 * MAX_OPTIONS))
         .with_state(state)
 }
@@ -525,7 +515,6 @@ async fn capabilities(State(state): State<Arc<App>>, headers: HeaderMap) -> Resu
                 "read": state.engine.can_read(format),
                 "write": state.engine.can_write(format),
                 "quality": state.engine.can_write(format) && format.quality(),
-                "public_inline": state.engine.can_read(format) && format.public_inline(),
             })
         })
         .collect();
@@ -534,6 +523,7 @@ async fn capabilities(State(state): State<Arc<App>>, headers: HeaderMap) -> Resu
         json!({
             "formats": formats, "max_input_bytes": MAX_INPUT, "min_target_bytes": MIN_TARGET, "min_webp_preview_bytes": MIN_PREVIEW_BYTES,
             "max_output_bytes": state.config.max_output, "max_pixels": state.config.max_pixels,
+            "s3_source": state.s3.is_some(), "result_ttl_seconds": state.config.result_ttl,
         }),
     ))
 }
@@ -544,30 +534,11 @@ async fn usage(State(state): State<Arc<App>>, headers: HeaderMap) -> Result<Resp
     Ok(json_response(
         StatusCode::OK,
         json!({"usage": actual, "limits": {
-            "object_bytes": state.config.object_bytes,
-            "object_count": state.config.object_count,
             "temporary_bytes": state.config.credential_temporary_bytes,
             "incomplete_jobs": state.config.per_credential_jobs,
             "running_jobs": state.config.per_credential_running,
             "uploads": state.config.per_credential_uploads,
         }}),
-    ))
-}
-
-async fn account_usage(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Response> {
-    let owner = authenticate(&state, &headers).await?;
-    if !valid_id(&id) {
-        return Err(error(422, "invalid_quota_account_id"));
-    }
-    let limit = state.db.account_limit(&owner);
-    let used = state.db.account_usage(owner, id).await.map_err(database)?;
-    Ok(json_response(
-        StatusCode::OK,
-        json!({"used_bytes": used, "limit_bytes": limit}),
     ))
 }
 
@@ -625,7 +596,6 @@ fn idempotency(
 }
 
 struct Upload {
-    id: String,
     blob: Blob,
     stage: Staged,
 }
@@ -691,8 +661,8 @@ async fn next_chunk(field: &mut Field<'_>) -> Result<Option<axum::body::Bytes>> 
 }
 
 async fn receive(state: &App, mut field: Field<'_>) -> Result<Upload> {
-    let object_id = id();
-    let relative = format!("uploads/{object_id}.upload");
+    let upload_id = id();
+    let relative = upload_relative(&upload_id);
     let path = state.config.data.join(&relative);
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -729,7 +699,6 @@ async fn receive(state: &App, mut field: Field<'_>) -> Result<Upload> {
     .map_err(internal)?
     .map_err(internal)?;
     Ok(Upload {
-        id: object_id,
         blob: Blob {
             relative,
             bytes,
@@ -779,19 +748,32 @@ fn check_options(state: &App, options: &Options) -> Result<()> {
     if compression.max_32px_blocks == Some(0) {
         return Err(error(422, "invalid_output_block_limit"));
     }
-    if let Destination::Object {
-        visibility,
-        quota_account_id,
-    } = &options.destination
-    {
-        if *visibility == Visibility::Public && !options.format.public_inline() {
-            return Err(error(422, "public_format_unsupported"));
-        }
-        if quota_account_id.as_deref().is_some_and(|id| !valid_id(id)) {
-            return Err(error(422, "invalid_quota_account_id"));
-        }
+    Ok(())
+}
+
+fn check_source(state: &App, owner: &str, source: &SourceRef) -> Result<()> {
+    let config = state
+        .config
+        .s3
+        .as_ref()
+        .ok_or(error(422, "s3_source_disabled"))?;
+    if !valid_bucket(&source.bucket) || !valid_key(&source.key) {
+        return Err(error(422, "invalid_source"));
+    }
+    if !config.permits(owner, source) {
+        return Err(error(403, "source_not_permitted"));
     }
     Ok(())
+}
+
+/// Identifies one conversion of one input, for the result cache.
+fn cache_key(options: &Options, input: &str) -> Result<String> {
+    let options = Options {
+        source: None,
+        ..options.clone()
+    };
+    let payload = serde_json::to_vec(&(options, input)).map_err(internal)?;
+    Ok(digest(payload))
 }
 
 async fn submit(State(state): State<Arc<App>>, request: Request) -> Result<Response> {
@@ -799,45 +781,61 @@ async fn submit(State(state): State<Arc<App>>, request: Request) -> Result<Respo
     let key = idempotency_key(request.headers())?;
     let _admission = state.uploads.take(&owner)?;
     state.enough_disk().await?;
-    let (options, mut uploaded, source) = match content_type(request.headers()) {
+    let job_id = id();
+    let (options, mut uploaded, source, origin, input) = match content_type(request.headers()) {
         "multipart/form-data" => {
             let (options, upload): (Options, _) =
                 multipart(&state, request, None, |options: &Options| {
-                    if options.source_object_id.is_some() {
+                    if options.source.is_some() {
                         return Err(error(422, "multiple_sources"));
                     }
                     check_options(&state, options)
                 })
                 .await?;
             let blob = upload.blob.clone();
-            (options, Some(upload), blob)
+            let input = format!("sha256:{}", blob.digest);
+            (options, Some(upload), Some(blob), None, input)
         }
         "application/json" => {
             let options: Options = read_json(request).await?;
             check_options(&state, &options)?;
-            let source_id = options
-                .source_object_id
-                .as_ref()
-                .ok_or(error(422, "missing_source"))?;
-            let object = owned_object(&state, &owner, source_id.clone()).await?;
-            (options, None, object.blob)
+            let source = options.source.clone().ok_or(error(422, "missing_source"))?;
+            check_source(&state, &owner, &source)?;
+            let client = state.s3.as_ref().ok_or(error(422, "s3_source_disabled"))?;
+            let head = client
+                .head(&source.bucket, &source.key)
+                .await
+                .map_err(|problem| match problem {
+                    s3::Error::NotFound => error(404, "source_not_found"),
+                    other => error(502, other.code()),
+                })?;
+            if head.bytes > MAX_INPUT {
+                return Err(error(413, "input_too_large"));
+            }
+            let input = format!("s3:{}\n{}\n{}", source.bucket, source.key, head.etag);
+            let origin = Origin {
+                bucket: source.bucket,
+                key: source.key,
+                etag: head.etag,
+                bytes: head.bytes,
+            };
+            (options, None, None, Some(origin), input)
         }
         _ => return Err(error(415, "unsupported_content_type")),
     };
-    let booking = idempotency(key, &options, &source.digest)?;
-    let job_id = id();
+    let booking = idempotency(key, &options, &input)?;
+    let cache = cache_key(&options, &input)?;
     let stamp = now();
     let job = Job {
         id: job_id.clone(),
-        owner,
-        source_object: options.source_object_id.clone(),
-        heavy: options.format.expensive()
-            || source.image.format.expensive()
-            || source.image.pixels() >= 12_000_000
-            || (options.compression.max_bytes.is_some()
-                && options.compression.first_quality.is_none()),
+        owner: owner.clone(),
+        // S3 sources are classified again once their dimensions are known.
+        heavy: source
+            .as_ref()
+            .is_some_and(|blob| options.heavy(&blob.image)),
         options,
         source,
+        origin,
         status: "queued".into(),
         queued: stamp,
         deadline: stamp + state.config.queue_seconds,
@@ -845,33 +843,59 @@ async fn submit(State(state): State<Arc<App>>, request: Request) -> Result<Respo
         finished: None,
         expires: None,
         result: None,
-        object_id: None,
         error: None,
     };
     // Once SQLite may commit, dropping a request leaves cleanup to the janitor.
     if let Some(upload) = &mut uploaded {
         upload.stage.committed();
     }
-    let outcome = state.db.submit(state.config.clone(), job, booking).await;
+    let outcome = state
+        .db
+        .submit(state.config.clone(), job, cache, booking)
+        .await;
     // Leave uncertain commits and disconnected requests to the janitor.
-    let discard = outcome.as_ref().is_ok_and(|result| *result != job_id)
+    let discard = outcome
+        .as_ref()
+        .is_ok_and(|result| !matches!(result, Submitted::New(_)))
         || outcome.as_ref().is_err_and(|value| value.is::<Reject>());
     if discard && let Some(upload) = uploaded {
         let _ = tokio::fs::remove_file(state.config.data.join(upload.blob.relative)).await;
     }
-    let job_id = outcome.map_err(database)?;
-    state.wake.notify_one();
-    let location = format!("/v1/jobs/{job_id}");
-    let mut response = json_response(
-        StatusCode::ACCEPTED,
-        json!({
-            "job_id":job_id, "status":"queued", "status_url":location, "poll_after_ms":1000,
-        }),
-    );
+    let outcome = outcome.map_err(database)?;
+    let (code, cache) = match &outcome {
+        Submitted::New(_) => {
+            state.wake.notify_one();
+            state.fetch_wake.notify_one();
+            (StatusCode::ACCEPTED, "miss")
+        }
+        Submitted::Replayed(_) => (StatusCode::ACCEPTED, "replay"),
+        Submitted::Cached(_) => (StatusCode::OK, "hit"),
+    };
+    let job = owned_job(&state, &owner, outcome.id().to_owned()).await?;
+    let status = if expired(&job) {
+        "expired"
+    } else {
+        job.status.as_str()
+    };
+    let location = format!("/v1/jobs/{}", job.id);
+    let mut data = json!({
+        "job_id":job.id, "status":status, "status_url":location, "cache":cache,
+    });
+    if live(status) {
+        data["poll_after_ms"] = json!(1000);
+    }
+    let mut response = json_response(code, data);
     response
         .headers_mut()
         .insert(header::LOCATION, location.parse().unwrap());
     Ok(response)
+}
+
+fn live(status: &str) -> bool {
+    matches!(
+        status,
+        "fetching" | "queued" | "running" | "cancel_requested"
+    )
 }
 
 async fn owned_job(state: &App, owner: &str, id: String) -> Result<Job> {
@@ -901,10 +925,7 @@ async fn job_status(
     let mut job = owned_job(&state, &owner, id.clone()).await?;
     let mut waited = false;
     if headers.get("prefer").is_some_and(|value| value == "wait=2")
-        && matches!(
-            job.status.as_str(),
-            "queued" | "running" | "cancel_requested"
-        )
+        && live(&job.status)
         && let Ok(_permit) = state.waiting.try_acquire()
     {
         // Subscribe before reading status so a completion cannot fall between the two.
@@ -928,42 +949,29 @@ async fn job_status(
     if let Some(finished) = job.finished {
         data["finished_at"] = json!(time(finished));
     }
-    if matches!(status, "queued" | "running" | "cancel_requested") {
+    if let Some(origin) = &job.origin {
+        data["source"] = json!({"bucket":origin.bucket,"key":origin.key,"etag":origin.etag});
+    }
+    if live(status) {
         data["poll_after_ms"] = json!(if waited { 0 } else { 1000 });
     }
     if let Some(code) = job.error {
         data["error"] = json!({"code":code});
     }
-    if status == "succeeded" {
-        if let Some((blob, expiration)) = job.result.zip(job.expires) {
-            let format = blob.image.format;
-            let resized = job.source.image.width != blob.image.width
-                || job.source.image.height != blob.image.height;
-            let file_name = blob.relative.rsplit('/').next().unwrap_or_default();
-            data["result"] = json!({
-                "type":"temporary", "format":format, "file_name":file_name,
-                "content_type":format.content_type(),"bytes":blob.bytes,
-                "width":blob.image.width,"height":blob.image.height,"resized":resized,
-                "expires_at":time(expiration),"download_url":format!("/v1/jobs/{}/result",job.id),
-            });
-        }
-        if let Some(object_id) = job.object_id {
-            data["result"] = json!({"type":"object","object_id":object_id});
-            if let Some(item) = state
-                .db
-                .object(object_id)
-                .await
-                .map_err(database)?
-                .filter(|value| value.deleted.is_none())
-            {
-                data["result"] = object_json(&state, &item);
-                data["result"]["type"] = json!("object");
-                data["result"]["resized"] = json!(
-                    job.source.image.width != item.blob.image.width
-                        || job.source.image.height != item.blob.image.height
-                );
-            }
-        }
+    if status == "succeeded"
+        && let Some((blob, expiration)) = job.result.zip(job.expires)
+    {
+        let format = blob.image.format;
+        let resized = job.source.as_ref().is_some_and(|source| {
+            source.image.width != blob.image.width || source.image.height != blob.image.height
+        });
+        let file_name = blob.relative.rsplit('/').next().unwrap_or_default();
+        data["result"] = json!({
+            "type":"temporary", "format":format, "file_name":file_name,
+            "content_type":format.content_type(),"bytes":blob.bytes,
+            "width":blob.image.width,"height":blob.image.height,"resized":resized,
+            "expires_at":time(expiration),"download_url":format!("/v1/jobs/{}/result",job.id),
+        });
     }
     Ok(json_response(StatusCode::OK, data))
 }
@@ -1011,283 +1019,13 @@ async fn result(
     if job.status != "succeeded" {
         return Err(error(409, "result_unavailable"));
     }
-    let blob = job.result.ok_or(error(409, "result_stored_as_object"))?;
-    serve_blob(&state, &owner, &blob, false, &headers).await
+    let blob = job.result.ok_or(error(410, "result_expired"))?;
+    serve_blob(&state, &owner, &blob).await
 }
 
-fn validate_display_name(name: &Option<String>) -> Result<()> {
-    if name
-        .as_ref()
-        .is_some_and(|name| name.len() > 1024 || name.chars().any(char::is_control))
-    {
-        return Err(error(422, "invalid_display_name"));
-    }
-    Ok(())
-}
-
-async fn upload_object(State(state): State<Arc<App>>, request: Request) -> Result<Response> {
-    let owner = authenticate(&state, request.headers()).await?;
-    let key = idempotency_key(request.headers())?;
-    if content_type(request.headers()) != "multipart/form-data" {
-        return Err(error(415, "unsupported_content_type"));
-    }
-    let _admission = state.uploads.take(&owner)?;
-    state.enough_disk().await?;
-    let (options, upload) = multipart(
-        &state,
-        request,
-        Some(ObjectOptions::default()),
-        |options: &ObjectOptions| validate_display_name(&options.display_name),
-    )
-    .await?;
-    if options.visibility == Visibility::Public && !upload.blob.image.format.public_inline() {
-        return Err(error(422, "public_format_unsupported"));
-    }
-    let booking = idempotency(key, &options, &upload.blob.digest)?;
-    let relative = object_relative(&upload.id, upload.blob.image.format);
-    persist(&state.config.data, &upload.blob.relative, &relative)
-        .await
-        .map_err(internal)?;
-    let item = Object {
-        id: upload.id,
-        owner,
-        blob: Blob {
-            relative: relative.clone(),
-            ..upload.blob
-        },
-        visibility: options.visibility,
-        display_name: options.display_name,
-        created: now(),
-        deleted: None,
-        quota_account_id: None,
-    };
-    let outcome = state
-        .db
-        .put_object(state.config.clone(), item.clone(), booking)
-        .await;
-    if outcome.as_ref().is_ok_and(|id| *id != item.id)
-        || outcome.as_ref().is_err_and(|err| err.is::<Reject>())
-    {
-        let _ = tokio::fs::remove_file(state.config.data.join(relative)).await;
-    }
-    let resolved = outcome.map_err(database)?;
-    let item = if resolved == item.id {
-        item
-    } else {
-        owned_object(&state, &item.owner, resolved).await?
-    };
-    let mut response = json_response(StatusCode::CREATED, object_json(&state, &item));
-    response.headers_mut().insert(
-        header::LOCATION,
-        format!("/v1/objects/{}", item.id).parse().unwrap(),
-    );
-    Ok(response)
-}
-
-async fn owned_object(state: &App, owner: &str, id: String) -> Result<Object> {
-    if !valid_id(&id) {
-        return Err(error(404, "not_found"));
-    }
-    state
-        .db
-        .object(id)
-        .await
-        .map_err(database)?
-        .filter(|item| item.owner == owner && item.deleted.is_none())
-        .ok_or(error(404, "not_found"))
-}
-
-fn object_json(state: &App, item: &Object) -> Value {
-    let blob = &item.blob;
-    let format = blob.image.format;
-    json!({
-        "object_id":item.id,"file_name":format!("{}.{}",item.id,format.extension()),
-        "format":format,"content_type":format.content_type(),"bytes":blob.bytes,
-        "width":blob.image.width,"height":blob.image.height,"visibility":item.visibility,
-        "display_name":item.display_name,"created_at":time(item.created),
-        "content_url":format!("/v1/objects/{}/content",item.id),"public_url":state.public_url(item),
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Page {
-    limit: Option<usize>,
-    cursor: Option<String>,
-}
-
-async fn list(
-    State(state): State<Arc<App>>,
-    Query(page): Query<Page>,
-    headers: HeaderMap,
-) -> Result<Response> {
-    let owner = authenticate(&state, &headers).await?;
-    let limit = page.limit.unwrap_or(50);
-    if !(1..=100).contains(&limit) {
-        return Err(error(422, "invalid_page_limit"));
-    }
-    let cursor = page
-        .cursor
-        .as_deref()
-        .map(|value| {
-            let (stamp, id) = value.split_once(':').ok_or(error(422, "invalid_cursor"))?;
-            if !valid_id(id) {
-                return Err(error(422, "invalid_cursor"));
-            }
-            let stamp = stamp
-                .parse::<i64>()
-                .map_err(|_| error(422, "invalid_cursor"))?;
-            Ok((stamp, id.to_owned()))
-        })
-        .transpose()?;
-    let mut items = state
-        .db
-        .objects(owner, cursor, limit + 1)
-        .await
-        .map_err(database)?;
-    let more = items.len() > limit;
-    items.truncate(limit);
-    let next = if more {
-        items
-            .last()
-            .map(|item| format!("{}:{}", item.created, item.id))
-    } else {
-        None
-    };
-    let items: Vec<_> = items.iter().map(|item| object_json(&state, item)).collect();
-    Ok(json_response(
-        StatusCode::OK,
-        json!({"items":items,"next_cursor":next}),
-    ))
-}
-
-async fn object_metadata(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Response> {
-    let owner = authenticate(&state, &headers).await?;
-    let item = owned_object(&state, &owner, id).await?;
-    Ok(json_response(StatusCode::OK, object_json(&state, &item)))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Patch {
-    visibility: Option<Visibility>,
-    #[serde(default, deserialize_with = "optional_nullable")]
-    display_name: Option<Option<String>>,
-}
-
-fn optional_nullable<'de, D: Deserializer<'de>>(
-    input: D,
-) -> std::result::Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(input).map(Some)
-}
-
-async fn patch(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> Result<Response> {
-    let owner = authenticate(&state, request.headers()).await?;
-    let item = owned_object(&state, &owner, id.clone()).await?;
-    let data: Patch = read_json(request).await?;
-    if let Some(name) = &data.display_name {
-        validate_display_name(name)?;
-    }
-    if data.visibility == Some(Visibility::Public) && !item.blob.image.format.public_inline() {
-        return Err(error(422, "public_format_unsupported"));
-    }
-    let updated = state
-        .db
-        .patch(owner, id, data.visibility, data.display_name)
-        .await
-        .map_err(database)?;
-    Ok(json_response(StatusCode::OK, object_json(&state, &updated)))
-}
-
-async fn delete(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<StatusCode> {
-    let owner = authenticate(&state, &headers).await?;
-    if !valid_id(&id) {
-        return Err(error(404, "not_found"));
-    }
-    state.db.delete(owner, id).await.map_err(database)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn object_content(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Response> {
-    let owner = authenticate(&state, &headers).await?;
-    let item = owned_object(&state, &owner, id).await?;
-    serve_blob(&state, &owner, &item.blob, false, &headers).await
-}
-
-async fn public_asset(
-    State(state): State<Arc<App>>,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-) -> Result<Response> {
-    let (id, extension) = name.split_once('.').ok_or(error(404, "not_found"))?;
-    if !valid_id(id) {
-        return Err(error(404, "not_found"));
-    }
-    let item = state
-        .db
-        .object(id.to_owned())
-        .await
-        .map_err(database)?
-        .filter(|item| {
-            item.deleted.is_none()
-                && item.visibility == Visibility::Public
-                && item.blob.image.format.public_inline()
-                && item.blob.image.format.extension() == extension
-        })
-        .ok_or(error(404, "not_found"))?;
-    serve_blob(&state, &item.owner, &item.blob, true, &headers).await
-}
-
-async fn serve_blob(
-    state: &App,
-    owner: &str,
-    blob: &Blob,
-    public: bool,
-    headers: &HeaderMap,
-) -> Result<Response> {
+async fn serve_blob(state: &App, owner: &str, blob: &Blob) -> Result<Response> {
     let etag = format!("\"{}\"", blob.digest);
-    let cache = if public && state.config.public_cache_seconds > 0 {
-        format!(
-            "public, max-age={}, must-revalidate",
-            state.config.public_cache_seconds
-        )
-    } else {
-        JSON_CACHE.to_owned()
-    };
-    if public
-        && headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
-            })
-    {
-        return Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, cache)
-            .body(Body::empty())
-            .map_err(internal);
-    }
+    let cache = JSON_CACHE;
     let permit = state.downloads.take(owner)?;
     let file = tokio::fs::File::open(state.config.data.join(&blob.relative))
         .await
@@ -1299,7 +1037,7 @@ async fn serve_blob(
             }
         })?;
     let file_name = blob.relative.rsplit('/').next().unwrap_or_default();
-    let disposition = if blob.image.format.public_inline() {
+    let disposition = if blob.image.format.inline() {
         "inline"
     } else {
         "attachment"
