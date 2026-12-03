@@ -115,14 +115,18 @@ S3LITE_BIN=/path/to/s3lite python3 tests/smoke.py
 
 当前使用受调度器限制的 libvips 子进程。生产部署需根据实际流量压测并行值，为编解码进程配置操作系统级内存约束。设计中的常驻编解码进程、调度组和 SVG、相机 RAW 适配属于后续实现。
 
-[基准说明](benchmarks/README.md)是存储拆分前的历史结果。
+## 接入
 
-## Syntrofic 项目接入
+调用方后端持有凭据，经本机回环地址或受控内网通道访问 API，不要把 API 直接暴露到公网。每个项目按用途注册独立的名称和密码，并在 `IMAGE_S3_GRANTS` 里为该凭据开放所需的 bucket 前缀。原图和需要长期保存的成品存放在 S3 兼容存储（例如 s3lite）里。
 
-新项目涉及图片格式转换时，统一接入此 HTTP API；图片存储使用 S3 兼容存储（s3lite）。每个项目按用途注册独立的名称和密码，由项目后端持有凭据，并在 `IMAGE_S3_GRANTS` 里为该凭据开放所需的 bucket 前缀。RackNerd 上的后端通过 `http://127.0.0.1:18180` 接入，其他主机通过受控内网通道接入。运行配置和接入约定见 [Syntrofic 内部部署文档](https://github.com/syntrofic/secret/tree/main/services/image-service)。
+## 统计页
 
-[公开统计页](https://image-status.syntrofic.com/)使用 React 与 Astryx 官方 Neutral 主题及组件。页面每分钟读取 `GET /stats.json` 刷新结果缓存占用、累计成功转换和平均处理时长。缓存字节数只统计未清理的结果文件，平均时长统计成功任务的处理阶段。成功计数与状态在同一个 SQLite 事务内提交，结果清理与服务重启后会保留累计数据。
+`dashboard/` 是一个 React 统计页，使用 Astryx 官方 Neutral 主题及组件。页面每分钟读取 `GET /stats.json`，刷新结果缓存占用、累计成功转换次数和平均处理时长。缓存字节数只统计尚未清理的结果文件，平均时长只统计成功任务的处理阶段。成功计数和任务状态在同一个 SQLite 事务内提交，所以清理结果或重启服务后累计数据仍然保留。
 
-`GET /activity.json` 提供上一个完整秒的排队（含取回中）和处理中任务数。任务在该秒内经过相应状态即计入，秒内重试按任务和状态去重。页面每秒刷新这两项。两个接口仅提供全站汇总。
+`GET /activity.json` 返回上一个完整秒内排队（含取回中）和处理中的任务数。任务在这一秒内经过某个状态就计入该状态，同一秒内的重试按任务和状态去重。页面每秒刷新这两项。两个接口都只提供全站汇总，可以通过反向代理公开；其余 API 只供内部访问。
 
-在 `dashboard/` 运行 `npm ci` 和 `npm run build` 生成 `dist/`。生产由 Caddy 提供静态文件并把两个统计接口转发给 Rust 服务。本地 `npm run dev` 会代理到监听 18180 的 Rust 服务。
+在 `dashboard/` 运行 `npm ci` 和 `npm run build` 生成 `dist/`。`npm run dev` 默认把两个统计接口代理到 `http://127.0.0.1:8080`，可用环境变量 `IMAGE_SERVICE_URL` 改成其他地址。
+
+## 许可证
+
+MIT 或 Apache-2.0，任选其一。见 [LICENSE-MIT](LICENSE-MIT) 和 [LICENSE-APACHE](LICENSE-APACHE)。

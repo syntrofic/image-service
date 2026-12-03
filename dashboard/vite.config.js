@@ -1,8 +1,9 @@
 import { defineConfig } from "vite";
 
+const target = process.env.IMAGE_SERVICE_URL ?? "http://127.0.0.1:8080";
 const proxy = {
-  "/stats.json": "http://127.0.0.1:18180",
-  "/activity.json": "http://127.0.0.1:18180",
+  "/stats.json": target,
+  "/activity.json": target,
 };
 
 export default defineConfig({
