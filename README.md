@@ -12,12 +12,14 @@
 
 安装 Rust 和提供 `vips`、`vipsheader` 的 libvips 工具包。建议 libvips 8.16 或更高，以使用原生 WebP 目标体积参数。服务启动时验证实际可用的输出编解码器，要求至少支持 WebP。生产部署在 HTTPS 反向代理后运行，数据目录由服务账号独占。数据目录只保存 SQLite 任务记录、待处理原图和结果缓存，丢失后不影响已存入 S3 的图片。
 
+S3 密钥由部署系统通过环境变量注入，也可用对应的 `_FILE` 变量指向文件。
+
 ```sh
 cargo build --locked --release
 IMAGE_DATA=./data IMAGE_LISTEN=127.0.0.1:8080 \
 IMAGE_S3_ENDPOINT=http://127.0.0.1:9000 \
-IMAGE_S3_ACCESS_KEY_ID_FILE=/run/secrets/s3-key-id \
-IMAGE_S3_SECRET_ACCESS_KEY_FILE=/run/secrets/s3-secret \
+IMAGE_S3_ACCESS_KEY_ID=... \
+IMAGE_S3_SECRET_ACCESS_KEY=... \
 IMAGE_S3_GRANTS='{"*": ["originals/shared/"]}' \
 ./target/release/image-service
 ```
